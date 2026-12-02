@@ -153,6 +153,7 @@ module lpu_mxm_weight_dequant_pipe #(
         q=stream_i[(Q_STREAM*LANES+lane)*8+:8];
         z=param_zero_q[param_buffer_i][lane];
         scale=param_scale_q[param_buffer_i][lane];
+        
         difference=$signed({q[7],q})-$signed({z[7],z});
         sign=difference[8]^scale[15];
         d1_magnitude_q[lane]<=difference[8]?8'(-difference):8'(difference);

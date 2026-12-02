@@ -3,9 +3,11 @@
 // Programming broadcasts identical contents to the Lane replicas.
 // EXP rows are 26 bits, RECIP/RSQRT rows 32 bits, and Log rows 50 bits.
 module lpu_vxm_tile_lut #(
+	// Counts: function types per Tile, Lane replicas per function, and coefficient rows per private SRAM.
 	parameter integer FUNCTION_COUNT = 3,
 	parameter integer LANES = 8,
 	parameter integer ENTRY_COUNT = 64,
+	// Bits in a physical-ALU response tag, not the number of stages or the SRAM read latency.
 	parameter integer STAGE_WIDTH = 4,
 	parameter integer FUNCTION_WIDTH = FUNCTION_COUNT <= 1 ? 1 : $clog2(FUNCTION_COUNT),
 	parameter integer ADDRESS_WIDTH = ENTRY_COUNT <= 1 ? 1 : $clog2(ENTRY_COUNT)
@@ -14,11 +16,13 @@ module lpu_vxm_tile_lut #(
 	input logic rst_ni,
 
 	input logic config_valid_i,
+	// Function id: 0=EXP, 1=RECIP, 2=RSQRT, optional 3=Log; programming broadcasts to every Lane replica.
 	input logic [FUNCTION_WIDTH-1:0] config_function_i,
 	input logic [15:0] config_input_min_i,
 	input logic [15:0] config_segment_width_i,
 	input logic write_valid_i,
 	input logic [FUNCTION_WIDTH-1:0] write_function_i,
+	// Coefficient-row index [0,ENTRY_COUNT-1] inside the selected function, measured in table rows.
 	input logic [ADDRESS_WIDTH-1:0] write_address_i,
 	input logic [15:0] write_k_i,
 	input logic [15:0] write_b_i,
@@ -33,6 +37,7 @@ module lpu_vxm_tile_lut #(
 	output logic [FUNCTION_COUNT*LANES*16-1:0] response_b_o,
 	output logic [FUNCTION_COUNT*LANES*50-1:0] response_log_o,
 
+	// Function configuration has been accepted; these bits do not prove that every coefficient row was programmed.
 	output logic [FUNCTION_COUNT-1:0] configured_o,
 	output logic [FUNCTION_COUNT*16-1:0] input_min_o,
 	output logic [FUNCTION_COUNT*16-1:0] segment_width_o,
@@ -63,7 +68,8 @@ module lpu_vxm_tile_lut #(
 			configured_o[function_id] = sram_configured[function_id*LANES];
 			input_min_o[function_id*16+:16] = sram_input_min[(function_id*LANES)*16+:16];
 			segment_width_o[function_id*16+:16] = sram_segment_width[(function_id*LANES)*16+:16];
-			// lane is the vector element [0,LANES-1]; sram_index=function_id*LANES+lane selects one private SRAM.
+			// Comment-only views: SramRequest[f][l]=Request[f][l] for address/valid; f=function_id, l=lane [0,LANES-1].
+			// Request names request_valid_i/request_address_i; SramRequest names sram_request_valid/sram_request_address.
 			for (integer lane = 0; lane < LANES; lane++)begin
 				integer sram_index;
 				sram_index = function_id * LANES + lane;
@@ -77,7 +83,8 @@ module lpu_vxm_tile_lut #(
 		response_k_o = '0;
 		response_b_o = '0;
 		response_log_o = '0;
-		// sram_index scans {function,Lane}; response_index preserves that coordinate and restores its physical Stage tag.
+		// For a valid tagged SRAM return: Response[f][l].{k,b,Log}=SramResponse[f][l].{k,b,Log}.
+		// Response[f][l].stage=SavedStage[f][l]; views name response_*_o, sram_response_* and response_stage_q.
 		for (integer sram_index = 0; sram_index < SRAM_COUNT; sram_index++)begin
 			integer response_index;
 			response_index = sram_index;
@@ -96,7 +103,7 @@ module lpu_vxm_tile_lut #(
 	generate
 		// function_index elaborates one LUT function bank, not another execution Stage.
 		for (function_index = 0; function_index < FUNCTION_COUNT; function_index++)begin : g_function
-			// lane_index elaborates its private Lane SRAM; flat SRAM_INDEX=function_index*LANES+lane_index.
+			// lane_index=l elaborates the private SRAM[f][l] replica for function f=function_index; each has one read port.
 			for (lane_index = 0; lane_index < LANES; lane_index++)begin : g_lane_sram
 				localparam integer SRAM_INDEX = function_index * LANES + lane_index;
 				localparam integer COEFFICIENT_WIDTH = function_index == 0 ? 13 : (function_index == 3 ? 25 : 16);
@@ -153,7 +160,7 @@ module lpu_vxm_tile_lut #(
 		else begin
 			response_tag_valid_q <= sram_request_valid;
 			fault_o <= (|sram_fault) || (config_valid_i && (config_function_i >= FUNCTION_COUNT)) || (write_valid_i && (write_function_i >= FUNCTION_COUNT)) || (write_valid_i && (write_function_i == 0) && ((|write_k_i[15:13]) || (|write_b_i[15:13])));
-			// sram_index scans private {function,Lane} ports and captures the requesting Stage alongside each read.
+			// On each read request: SavedStage[f][l] <- request_stage_i[f][l], preserving function/Lane for the one-cycle return.
 			for (integer sram_index = 0; sram_index < SRAM_COUNT; sram_index++)begin
 				if(sram_request_valid[sram_index])begin
 					response_stage_q[sram_index*STAGE_WIDTH+:STAGE_WIDTH] <= request_stage_i[sram_index*STAGE_WIDTH+:STAGE_WIDTH];

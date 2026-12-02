@@ -5,12 +5,14 @@
 // is aligned with 1.5 in Q55, subtracted, and rounded to FP32 only once.
 module lpu_vxm_fp32_rsqrt_correction (
 	input logic enable_i,
+	// m is the normalized positive RSQRT operand; y_squared is the square of its current approximate reciprocal root.
 	input logic [31:0] m_i,
 	input logic [31:0] y_squared_i,
 	output logic [31:0] correction_o,
 	output logic range_fault_o
 );
 	function automatic logic [31:0] q55_to_fp32_rne(input logic [63:0] magnitude);
+		// Zero-based numeric bit position of the highest one in a Q55 magnitude; -1 means the magnitude is zero.
 		integer leading_bit;
 		integer shift;
 		integer exponent;

@@ -4,12 +4,14 @@ module lpu_vxm_input_converter #(
 	parameter integer CONTAINER_WIDTH = 32
 ) (
 	input logic valid_i,
+	// Source and compute codes use 0=FP16, 1=BF16, 2=FP32; they are type encodings, not literal bit widths.
 	input logic [1:0] source_dtype_i,
 	input logic [1:0] compute_dtype_i,
 	input logic [CONTAINER_WIDTH-1:0] raw_data_i,
 
 	output logic valid_o,
 	output logic [CONTAINER_WIDTH-1:0] converted_data_o,
+	// A supported valid request changes numeric format; same-format pass-through leaves this flag clear.
 	output logic conversion_active_o,
 	output logic unsupported_conversion_o
 );

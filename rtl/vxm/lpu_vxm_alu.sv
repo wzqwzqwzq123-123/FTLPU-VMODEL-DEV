@@ -1,6 +1,7 @@
 module lpu_vxm_alu #(
 	// 0: C0/C2 basic-only, 1: C1 with Exp, 2: C3 with Reciprocal/Rsqrt/Log.
 	parameter integer SPECIAL_KIND = lpu_pkg::VXM_SPECIAL_NONE,
+	// Available special-function types and coefficient rows per function; these are counts, not Bank/row indices.
 	parameter integer LUT_BANK_COUNT = 3,
 	parameter integer LUT_ENTRY_COUNT = 64,
 	parameter integer LUT_BANK_WIDTH = LUT_BANK_COUNT <= 1 ? 1 : $clog2(LUT_BANK_COUNT),
@@ -9,6 +10,7 @@ module lpu_vxm_alu #(
 	input logic clk_i,
 	input logic rst_ni,
 	input logic input_valid_i,
+	// Numeric-format code: 0=FP16, 1=BF16, 2=FP32; lhs/rhs remain 32-bit containers in every format.
 	input logic [1:0] data_format_i,
 	input logic [3:0] opcode_i,
 	input logic [31:0] lhs_i,
@@ -18,6 +20,7 @@ module lpu_vxm_alu #(
 	input logic [LUT_BANK_COUNT*16-1:0] lut_input_min_i,
 	input logic [LUT_BANK_COUNT*16-1:0] lut_segment_width_i,
 	output logic lut_read_valid_o,
+	// Function selector EXP/RECIP/RSQRT/optional Log; address_o selects a coefficient row within that function.
 	output logic [LUT_BANK_WIDTH-1:0] lut_read_bank_o,
 	output logic [LUT_ADDRESS_WIDTH-1:0] lut_read_address_o,
 	input logic lut_read_valid_i,
@@ -35,6 +38,7 @@ module lpu_vxm_alu #(
 );
 	import lpu_pkg::*;
 
+	// A presented request passed format/opcode checks; readiness still determines whether the caller may advance.
 	logic supported_request;
 	logic basic_request;
 	logic special_request;
@@ -64,9 +68,33 @@ module lpu_vxm_alu #(
 
 	// One physical classification front end per source operand is shared by
 	// every downstream operation.  Opcode decode remains parallel to unpack.
-	lpu_vxm_float_unpack u_lhs_unpack ( .data_format_i, .value_i(lhs_i), .format_valid_o(lhs_format_valid), .sign_o(lhs_sign), .exponent_o(lhs_exponent), .fraction_o(lhs_fraction), .effective_zero_o(lhs_zero), .was_subnormal_o(), .is_normal_o(), .is_inf_o(lhs_inf), .is_nan_o(lhs_nan) );
+	lpu_vxm_float_unpack u_lhs_unpack (
+		.data_format_i,
+		.value_i(lhs_i),
+		.format_valid_o(lhs_format_valid),
+		.sign_o(lhs_sign),
+		.exponent_o(lhs_exponent),
+		.fraction_o(lhs_fraction),
+		.effective_zero_o(lhs_zero),
+		.was_subnormal_o(),
+		.is_normal_o(),
+		.is_inf_o(lhs_inf),
+		.is_nan_o(lhs_nan)
+	);
 
-	lpu_vxm_float_unpack u_rhs_unpack ( .data_format_i, .value_i(rhs_i), .format_valid_o(rhs_format_valid), .sign_o(rhs_sign), .exponent_o(rhs_exponent), .fraction_o(rhs_fraction), .effective_zero_o(rhs_zero), .was_subnormal_o(), .is_normal_o(), .is_inf_o(rhs_inf), .is_nan_o(rhs_nan) );
+	lpu_vxm_float_unpack u_rhs_unpack (
+		.data_format_i,
+		.value_i(rhs_i),
+		.format_valid_o(rhs_format_valid),
+		.sign_o(rhs_sign),
+		.exponent_o(rhs_exponent),
+		.fraction_o(rhs_fraction),
+		.effective_zero_o(rhs_zero),
+		.was_subnormal_o(),
+		.is_normal_o(),
+		.is_inf_o(rhs_inf),
+		.is_nan_o(rhs_nan)
+	);
 
 	// Classify the request, select Basic/Special readiness, and merge results; Basic wins a simultaneous completion.
 	always_comb begin

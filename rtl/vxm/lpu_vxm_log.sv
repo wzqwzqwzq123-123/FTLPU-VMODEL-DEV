@@ -16,6 +16,7 @@ module lpu_vxm_log (
 	output logic lut_read_valid_o,
 	output logic [5:0] lut_read_address_o,
 	input logic lut_read_valid_i,
+	// One coefficient row: [49:22]=ln(c) in UQ0.28, [21:0]=1/c in UQ1.21; not an IEEE float container.
 	input logic [49:0] lut_read_data_i,
 	output logic multiply_enable_o,
 	output logic [31:0] multiply_lhs_o,
@@ -42,6 +43,7 @@ module lpu_vxm_log (
 	state_t state_q;
 	logic [1:0] format_q;
 	logic lookup_q, direct_q, near_q;
+	// delta_q is the numeric range-reduction residual, u_q its scaled polynomial argument, and h_q a Horner value.
 	logic [31:0] direct_result_q, delta_q, u_q, h_q;
 	// LUT base ln(c) in UQ0.28; exponent_q is the signed binary exponent used by exponent*ln(2).
 	logic [27:0] base_q;
@@ -57,6 +59,7 @@ module lpu_vxm_log (
 	logic [31:0] inverse_value, mul_lhs, mul_rhs, mul_product;
 	logic [31:0] rounded_product, add_rhs, horner_value, restored_value;
 	logic multiply_enable;
+	// Signed Q40 arithmetic terms (40 fractional bits) for residual + exponent*ln(2) + LUT base restoration.
 	logic signed [47:0] residual_fixed, exponent_fixed, base_fixed, sum_fixed;
 
 	// Range-reduce the effective operand into an LUT address/residual or a direct special-case result.

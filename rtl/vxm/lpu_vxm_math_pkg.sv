@@ -1,3 +1,4 @@
+// Floating-point values are passed as encoded bit patterns; integer conversion results are numeric signed integers.
 package lpu_vxm_math_pkg;
 	function automatic signed [31:0] fp32_to_sint(input logic [31:0] bits);
 		logic signed [31:0] value;
@@ -199,6 +200,7 @@ package lpu_vxm_math_pkg;
 		end
 	endfunction
 
+	// distance is a significand alignment count in bits; the sticky result bit summarizes every discarded position.
 	function automatic logic [26:0] fp32_shift_right_sticky(input logic [26:0] value, input integer distance);
 		logic [26:0] shifted;
 		logic sticky;
@@ -449,6 +451,7 @@ package lpu_vxm_math_pkg;
 		end
 	endfunction
 
+	// term is a polynomial degree [0,20]; return FP32 1/(term!), or zero outside this table's supported range.
 	function automatic logic [31:0] fp32_reciprocal_factorial(input integer term);
 		begin
 			case (term)

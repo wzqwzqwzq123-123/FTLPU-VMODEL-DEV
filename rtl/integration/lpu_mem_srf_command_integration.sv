@@ -22,16 +22,24 @@ module lpu_mem_srf_command_integration #(
 ) (
   input  logic clk_i,
   input  logic rst_ni,
+
+  // Per-bank formal MEM instruction input from the scheduler boundary.
   input  logic [F*2-1:0] vmodel_issue_valid_i,
   input  logic [F*2*lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] vmodel_issue_instruction_i,
+
+  // Per-bank Native command output and conversion status.
   output logic [F*2-1:0] native_issue_valid_o,
   output logic [F*2*32-1:0] native_issue_o,
   output logic [F*2-1:0] command_fault_o,
   output logic [F*2-1:0] command_unsupported_o,
+
+  // Bidirectional SRF boundary input and output Streams.
   input  logic [2*T*STREAMS-1:0] boundary_valid_i,
   input  logic [2*T*STREAMS*SEGMENT_BITS-1:0] boundary_data_i,
   output logic [2*T*STREAMS-1:0] boundary_valid_o,
   output logic [2*T*STREAMS*SEGMENT_BITS-1:0] boundary_data_o,
+
+  // SRF state and observed MEM consumer/producer traffic.
   output logic [2*COLUMNS*T*STREAMS-1:0] state_valid_o,
   output logic [2*COLUMNS*T*STREAMS*SEGMENT_BITS-1:0] state_data_o,
   output logic [(F/G+1)*(2*STREAMS*T)-1:0]
@@ -41,6 +49,8 @@ module lpu_mem_srf_command_integration #(
   output logic [F*2*T-1:0] mem_producer_direction_o,
   output logic [F*2*T*5-1:0] mem_producer_stream_o,
   output logic [F*2*T*4-1:0] mem_producer_boundary_o,
+
+  // SRF/MEM conflicts, execution fault and busy status.
   output logic [2*COLUMNS*T-1:0] srf_collision_o,
   output logic [2*COLUMNS*T-1:0] srf_invalid_consume_o,
   output logic [F*2*T-1:0] mem_internal_collision_o,

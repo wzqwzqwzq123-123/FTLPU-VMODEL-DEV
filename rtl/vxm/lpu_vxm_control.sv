@@ -3,6 +3,7 @@ module lpu_vxm_control (
 	input logic rst_ni,
 	input logic datapath_idle_i,
 
+	// Per logical queue, a Local instruction-present pulse; each word configures both mirrored physical Stages.
 	input logic [7:0] local_issue_valid_i,
 	input logic [8*lpu_pkg::VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] local_issue_instruction_i,
 	input logic global_issue_valid_i,
@@ -25,22 +26,49 @@ module lpu_vxm_control (
 	logic control_idle;
 	logic [3:0] global_row_valid;
 	logic [4*CONFIG_WIDTH-1:0] global_row_config;
+	// One retained "Global configuration received" flag per physical Tile, not a count of words in flight.
 	logic [3:0] global_row_loaded_q;
 	logic [4*CONFIG_WIDTH-1:0] global_row_config_q;
 
 	assign control_idle = !(|tile_local_valid_o) && !(|global_row_valid);
 
-	lpu_vxm_global_config #( .CONFIG_WIDTH(CONFIG_WIDTH) ) u_global_config ( .clk_i, .rst_ni, .write_valid_i(global_issue_valid_i), .write_data_i(global_issue_instruction_i), .commit_i(global_issue_valid_i), .safe_i(datapath_idle_i && control_idle), .commit_ready_o(), .apply_o(config_apply), .apply_data_o(config_apply_data), .config_valid_o(global_config_valid_o), .current_config_o(), .fault_o(global_config_fault_o) );
+	lpu_vxm_global_config #(
+		.CONFIG_WIDTH(CONFIG_WIDTH)
+	) u_global_config (
+		.clk_i,
+		.rst_ni,
+		.write_valid_i(global_issue_valid_i),
+		.write_data_i(global_issue_instruction_i),
+		.commit_i(global_issue_valid_i),
+		.safe_i(datapath_idle_i && control_idle),
+		.commit_ready_o(),
+		.apply_o(config_apply),
+		.apply_data_o(config_apply_data),
+		.config_valid_o(global_config_valid_o),
+		.current_config_o(),
+		.fault_o(global_config_fault_o)
+	);
 
 	// The global word follows the same four-row geometry as the local words.
 	// Each row retains its most recently received word after the valid pulse.
-	lpu_control_pipeline #( .WIDTH(CONFIG_WIDTH), .ROWS(4) ) u_global_wave ( .clk_i, .rst_ni, .issue_valid_i(config_apply), .issue_payload_i(config_apply_data), .row_valid_o(global_row_valid), .row_payload_o(global_row_config) );
+	lpu_control_pipeline #(
+		.WIDTH(CONFIG_WIDTH),
+		.ROWS(4)
+	) u_global_wave (
+		.clk_i,
+		.rst_ni,
+		.issue_valid_i(config_apply),
+		.issue_payload_i(config_apply_data),
+		.row_valid_o(global_row_valid),
+		.row_payload_o(global_row_config)
+	);
 
-	// Overlay the arriving Global word on each Tile row while retaining previously loaded rows.
+	// Views GlobalConfig/GlobalWave/RetainedConfig name tile_global_config_o/global_row_config/global_row_config_q by Tile t.
+	// GlobalConfig[t]=GlobalWave[t] when its valid arrives, otherwise RetainedConfig[t].
 	always_comb begin
 		tile_global_config_o = global_row_config_q;
 		tile_global_config_valid_o = global_row_loaded_q | global_row_valid;
-		// row is the physical Tile row [0,3]; each Global word begins at row*CONFIG_WIDTH bits.
+		// row=t is the physical Tile [0,3]; only that Tile's word is replaced by the arriving Global wave.
 		for (integer row = 0; row < 4; row++)begin
 			if(global_row_valid[row])begin
 				tile_global_config_o[row*CONFIG_WIDTH+:CONFIG_WIDTH] = global_row_config[row*CONFIG_WIDTH+:CONFIG_WIDTH];
@@ -72,9 +100,21 @@ module lpu_vxm_control (
 			logic [3:0] row_valid;
 			logic [4*LOCAL_WIDTH-1:0] row_instruction;
 
-			lpu_control_pipeline #( .WIDTH(LOCAL_WIDTH), .ROWS(4) ) u_pipeline ( .clk_i, .rst_ni, .issue_valid_i(local_issue_valid_i[queue]), .issue_payload_i(local_issue_instruction_i[queue*LOCAL_MAX_WIDTH+:LOCAL_WIDTH]), .row_valid_o(row_valid), .row_payload_o(row_instruction) );
+			lpu_control_pipeline #(
+				.WIDTH(LOCAL_WIDTH),
+				.ROWS(4)
+			) u_pipeline (
+				.clk_i,
+				.rst_ni,
+				.issue_valid_i(local_issue_valid_i[queue]),
+				.issue_payload_i(local_issue_instruction_i[queue*LOCAL_MAX_WIDTH+:LOCAL_WIDTH]),
+				.row_valid_o(row_valid),
+				.row_payload_o(row_instruction)
+			);
 
-			// tile is the receiving physical row [0,3]; flat word=(tile*8+queue), with LOCAL_MAX_WIDTH bits per word.
+			// Views: TileLocal[t][q]=zero_extend(LocalWave[q][t]); TileLocalValid[t][q]=LocalWaveValid[q][t].
+			// TileLocal/Valid view tile_local_instruction_o/tile_local_valid_o; LocalWave views this queue's row_instruction/row_valid.
+			// t=tile is physical row [0,3], q=queue is logical Local control [0,7]; zero extension preserves its native word width.
 			for (genvar tile = 0; tile < 4; tile++)begin : gen_tile
 				wire [LOCAL_MAX_WIDTH-1:0] padded_instruction = LOCAL_MAX_WIDTH'(row_instruction[tile*LOCAL_WIDTH+:LOCAL_WIDTH]);
 				assign tile_local_valid_o[tile*8+queue] = row_valid[tile];

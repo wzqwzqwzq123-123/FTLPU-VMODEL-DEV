@@ -3,8 +3,11 @@
 // Stateless conversion from the formal MEM machine code to the private
 // 32-bit Native control word. Legal but unimplemented operations fail closed.
 module lpu_mem_command_adapter (
+  // Scheduled instruction from the MEM issue interface.
   input  logic        issue_valid_i,
   input  logic [lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] issue_instruction_i,
+
+  // Native execution command and encoding/support status.
   output logic        native_valid_o,
   output logic [lpu_pkg::MEM_NATIVE_COMMAND_WIDTH-1:0] native_command_o,
   output logic        command_fault_o,

@@ -4,7 +4,9 @@ module lpu_vxm_local_decoder #(
 	// Physical ALU position [0,15] determines chain-head/tail roles independently of the logical queue number.
 	parameter integer PHYSICAL_STAGE = LOCAL_QUEUE
 ) (
+	// One queue-specific compact basic instruction, not a Macro bitstream or a complete Tile configuration.
 	input logic [lpu_pkg::VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] instruction_i,
+	// Encoded chain length: 0/1/2 means 2/4/8 physical ALUs; code 3 is illegal.
 	input logic [1:0] chain_length_i,
 
 	output logic [3:0] opcode_o,
@@ -16,6 +18,7 @@ module lpu_vxm_local_decoder #(
 );
 	import lpu_pkg::*;
 
+	// Raw queue-layout source codes; lhs_source_o/rhs_source_o are the wider semantic source selectors after decoding.
 	logic [1:0] lhs_code;
 	logic [1:0] rhs_code;
 	logic       upper_bits_nonzero;

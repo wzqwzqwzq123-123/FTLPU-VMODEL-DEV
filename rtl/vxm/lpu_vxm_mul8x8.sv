@@ -1,5 +1,6 @@
 module lpu_vxm_mul8x8 (
 	input logic enable_i,
+	// Unsigned significand byte slices; these are integer partial-product operands, not standalone 8-bit float formats.
 	input logic [7:0] lhs_i,
 	input logic [7:0] rhs_i,
 	output logic [15:0] product_o

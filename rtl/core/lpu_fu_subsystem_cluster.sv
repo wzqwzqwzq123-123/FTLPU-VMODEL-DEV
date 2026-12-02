@@ -2,12 +2,14 @@ module lpu_fu_subsystem_cluster #(
 	parameter integer MEM_IMEM_DEPTH = 131072,
 	parameter integer MXM_IMEM_DEPTH = 65536,
 	parameter integer VXM_IMEM_DEPTH = 256,
+	parameter integer SXM_IMEM_DEPTH = 2048,
 	parameter integer ACTIVE_CONTEXTS = 4,
 	parameter integer MEM_DEPTH_ROWS = lpu_pkg::SRAM_DEPTH_ROWS,
 	parameter integer ACTIVE_MEM_COLUMNS = 52,
 	parameter integer MXM_ACCUMULATOR_BLOCK_COUNT = lpu_pkg::MXM_ACCUMULATOR_BLOCK_COUNT,
 	parameter bit USE_SRAM_MACRO = 1'b0,
 	parameter bit USE_NATIVE_MEM = 1'b1,
+	parameter logic [lpu_pkg::MEM_BANK_COUNT-1:0] SXM_MEM_BANK_MASK = '0,
 	parameter bit ENABLE_QCTL = 1'b0,
 	parameter integer QCTL_QUEUE_COUNT = 228,
 	parameter integer QCTL_TOTAL_CAPACITY = 512,
@@ -32,12 +34,17 @@ module lpu_fu_subsystem_cluster #(
 	input logic [lpu_program_load_pkg::PROGRAM_RELAY_PORT_COUNT-1:0] mem_program_last_i,
 	output logic [lpu_program_load_pkg::PROGRAM_RELAY_PORT_COUNT-1:0] mem_program_error_o,
 
+	// MXM Program Port handshake per MXM instance: two instances on each Hemisphere.
 	input logic [3:0] mxm_program_valid_i,
 	output logic [3:0] mxm_program_ready_o,
 	output logic [3:0] mxm_program_error_o,
+
+	// SXM Program Port handshake per Hemisphere.
 	input logic [1:0] sxm_program_valid_i,
 	output logic [1:0] sxm_program_ready_o,
 	output logic [1:0] sxm_program_error_o,
+
+	// Shared outer Program Port payload for the selected MXM or SXM endpoint.
 	input logic [2*lpu_program_load_pkg::PROGRAM_LOAD_CONTROL_WIDTH-1:0] outer_program_control_i,
 	input logic [2*lpu_program_load_pkg::PROGRAM_DESTINATION_WIDTH-1:0] outer_program_destination_i,
 	input logic [33:0] outer_program_address_i,
@@ -45,6 +52,7 @@ module lpu_fu_subsystem_cluster #(
 	input logic [7:0] outer_program_strb_i,
 	input logic [1:0] outer_program_last_i,
 
+	// Central VXM Program Port handshake and payload.
 	input logic vxm_program_valid_i,
 	output logic vxm_program_ready_o,
 	output logic vxm_program_error_o,
@@ -55,6 +63,7 @@ module lpu_fu_subsystem_cluster #(
 	input logic [3:0] vxm_program_strb_i,
 	input logic vxm_program_last_i,
 
+	// Cluster execution start, frontend readiness and fault summary.
 	input logic program_start_i,
 	output logic program_start_ready_o,
 	output logic started_o,
@@ -67,25 +76,37 @@ module lpu_fu_subsystem_cluster #(
 	// QCTL has 208 MEM Bank lanes followed by four lanes for each MXM Stream:
 	// Load, Dequant, Compute, ParamLoad and Backend.
 	input logic qctl_load_mode_i,
+
+	// QCTL partition configuration: queue, logical base, count and program generation.
 	input logic qctl_partition_valid_i,
 	output logic qctl_partition_ready_o,
 	input logic [$clog2(QCTL_QUEUE_COUNT)-1:0] qctl_partition_queue_i,
 	input logic [8:0] qctl_partition_base_i,
 	input logic [4:0] qctl_partition_count_i,
 	input logic [63:0] qctl_partition_generation_i,
+
+	// QCTL records written by logical pool address.
 	input logic qctl_load_valid_i,
 	output logic qctl_load_ready_o,
 	input logic [8:0] qctl_load_address_i,
 	input logic [95:0] qctl_load_data_i,
+
+	// QCTL barrier participant mask.
 	input logic [QCTL_QUEUE_COUNT-1:0] qctl_sync_participant_mask_i,
+
+	// QCTL event input with a shared tag and target queue mask.
 	input logic qctl_event_valid_i,
 	output logic qctl_event_ready_o,
 	input logic [31:0] qctl_event_tag_i,
 	input logic [QCTL_QUEUE_COUNT-1:0] qctl_event_target_mask_i,
 	output logic qctl_event_backpressure_o,
+
+	// QCTL MEM packet retirement request and acknowledgement.
 	output logic [QCTL_QUEUE_COUNT-1:0] qctl_mem_packet_valid_o,
 	output logic [QCTL_QUEUE_COUNT*32-1:0] qctl_mem_packet_ordinal_o,
 	input logic [QCTL_QUEUE_COUNT-1:0] qctl_mem_packet_retired_i,
+
+	// QCTL active queues, wait state and aggregate completion/fault status.
 	output logic [QCTL_QUEUE_COUNT-1:0] qctl_queue_active_o,
 	output logic [QCTL_QUEUE_COUNT-1:0] qctl_wait_event_blocked_o,
 	output logic [QCTL_QUEUE_COUNT-1:0] qctl_primed_o,
@@ -93,35 +114,62 @@ module lpu_fu_subsystem_cluster #(
 	output logic qctl_fault_o,
 	output logic [7:0] qctl_fault_code_o,
 
+	// Per-bank MEM instruction issue observation.
 	output logic [lpu_pkg::MEM_BANK_COUNT-1:0] local_mem_issue_valid_o,
 	output logic [lpu_pkg::MEM_BANK_COUNT*lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] local_mem_issue_instruction_o,
 	output logic [lpu_pkg::MEM_BANK_COUNT*32-1:0] local_mem_issue_cycle_o,
+
+	// Per-MXM Load instruction issue observation.
 	output logic [3:0] local_mxm_load_issue_valid_o,
 	output logic [4*lpu_mxm_isa_pkg::LOAD_INSTRUCTION_BITS-1:0] local_mxm_load_issue_instruction_o,
 	output logic [4*32-1:0] local_mxm_load_issue_cycle_o,
+
+	// Per-MXM Dequant instruction issue observation.
 	output logic [3:0] local_mxm_dequant_issue_valid_o,
 	output logic [4*lpu_mxm_isa_pkg::DEQUANT_INSTRUCTION_BITS-1:0] local_mxm_dequant_issue_instruction_o,
 	output logic [4*32-1:0] local_mxm_dequant_issue_cycle_o,
+
+	// Per-MXM Compute instruction issue observation.
 	output logic [3:0] local_mxm_compute_issue_valid_o,
 	output logic [4*lpu_mxm_isa_pkg::COMPUTE_INSTRUCTION_BITS-1:0] local_mxm_compute_issue_instruction_o,
 	output logic [4*32-1:0] local_mxm_compute_issue_cycle_o,
+
+	// Per-MXM Parameter Load instruction issue observation.
 	output logic [3:0] local_mxm_param_load_issue_valid_o,
 	output logic [4*lpu_mxm_isa_pkg::PARAM_LOAD_INSTRUCTION_BITS-1:0] local_mxm_param_load_issue_instruction_o,
 	output logic [4*32-1:0] local_mxm_param_load_issue_cycle_o,
+
+	// Per-MXM Backend instruction issue observation.
 	output logic [3:0] local_mxm_backend_issue_valid_o,
 	output logic [4*lpu_mxm_backend_isa_pkg::BACKEND_INSTRUCTION_BITS-1:0] local_mxm_backend_issue_instruction_o,
 	output logic [4*32-1:0] local_mxm_backend_issue_cycle_o,
 
+	// Eastbound MEM-boundary Streams, grouped by Hemisphere.
 	input logic [2*4*32-1:0] mem_east_edge_valid_i,
 	input logic [2*4*32*64-1:0] mem_east_edge_data_i,
 	output logic [2*4*32-1:0] mem_east_edge_valid_o,
 	output logic [2*4*32*64-1:0] mem_east_edge_data_o,
+
+	// Westbound MEM-boundary Streams, grouped by Hemisphere.
 	input logic [2*4*32-1:0] mem_west_edge_valid_i,
 	input logic [2*4*32*64-1:0] mem_west_edge_data_i,
 	output logic [2*4*32-1:0] mem_west_edge_valid_o,
 	output logic [2*4*32*64-1:0] mem_west_edge_data_o,
+
+	// FU faults and Stream conflict status.
 	output logic [lpu_pkg::MEM_BANK_COUNT-1:0] mem_fault_o,
 	output logic [1:0] mxm_fault_o,
+	// Ready and execution drain for banks assigned to SXM's dedicated MEM sink.
+	input logic [lpu_pkg::MEM_BANK_COUNT-1:0] sxm_mem_issue_ready_i,
+	input logic [1:0] sxm_mem_execution_busy_i,
+
+	// CModel SXM execution boundary. For each Hemisphere, bit 0 is T and bit 1 is P.
+	output logic [3:0] sxm_tp_issue_valid_o,
+	input logic [3:0] sxm_tp_issue_ready_i,
+	output logic [59:0] sxm_tp_issue_operand_o,
+	output logic [3:0] sxm_tp_issue_fifo_transpose_o,
+	output logic [127:0] sxm_tp_issue_cycle_o,
+	input logic [1:0] sxm_tp_execution_busy_i,
 	output logic [1:0] sxm_fault_o,
 	output logic vxm_fault_o,
 	output logic [1:0] stream_conflict_o
@@ -337,6 +385,8 @@ module lpu_fu_subsystem_cluster #(
 
 			lpu_mem_subsystem #(
 				.HEMISPHERE_INDEX(HEMISPHERE_INDEX),
+				.SXM_MEM_BANK_MASK(SXM_MEM_BANK_MASK[HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:
+					lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
 				.IMEM_DEPTH(MEM_IMEM_DEPTH),
 				.ACTIVE_CONTEXTS(ACTIVE_CONTEXTS),
 				.DEPTH_ROWS(MEM_DEPTH_ROWS),
@@ -429,6 +479,9 @@ module lpu_fu_subsystem_cluster #(
 				.external_issue_valid_i('0),
 				.external_issue_ready_o(),
 				.external_issue_instruction_i('0),
+				.sxm_mem_issue_ready_i(sxm_mem_issue_ready_i[
+					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
+				.sxm_mem_execution_busy_i(sxm_mem_execution_busy_i[HEMISPHERE_INDEX]),
 				.local_issue_valid_o(local_mem_issue_valid_o[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
 				.local_issue_instruction_o(local_mem_issue_instruction_o[
@@ -452,9 +505,8 @@ module lpu_fu_subsystem_cluster #(
 				.conflict_o(mem_stream_conflict)
 			);
 
-			// SXM instruction loading remains disabled until its local control contract is defined.
-			// The tail Relay writes local CTRL/EXEC calendars; each Hemisphere owns its ROW core.
-			lpu_sxm_native_subsystem #(.T(4)) u_sxm_subsystem (
+			// This Hemisphere's tail Relay loads the independent CModel T/P queues.
+			lpu_sxm_tp_program_frontend #(.IMEM_DEPTH(SXM_IMEM_DEPTH)) u_sxm_tp_frontend (
 				.clk_i, .rst_ni, .program_reset_i,
 				.program_valid_i(sxm_program_valid_i[HEMISPHERE_INDEX]),
 				.program_ready_o(sxm_program_ready_o[HEMISPHERE_INDEX]),
@@ -468,11 +520,26 @@ module lpu_fu_subsystem_cluster #(
 				.run_i(execution_run), .schedule_cycle_i(schedule_cycle_q),
 				.frontend_ready_o(sxm_frontends_ready[HEMISPHERE_INDEX]),
 				.frontend_idle_o(sxm_frontends_idle[HEMISPHERE_INDEX]),
-				.east_inner_valid_i(mem_east_valid), .east_inner_data_i(mem_east_data),
-				.east_outer_valid_o(sxm_east_valid), .east_outer_data_o(sxm_east_data),
-				.west_outer_valid_i(mxm_west_valid), .west_outer_data_i(mxm_west_data),
-				.west_inner_valid_o(sxm_west_valid), .west_inner_data_o(sxm_west_data),
-				.fault_o(sxm_fault), .conflict_o(sxm_stream_conflict)
+				.issue_valid_o(sxm_tp_issue_valid_o[HEMISPHERE_INDEX*2+:2]),
+				.issue_ready_i({sxm_tp_issue_ready_i[HEMISPHERE_INDEX*2+1] === 1'b1,
+					sxm_tp_issue_ready_i[HEMISPHERE_INDEX*2] === 1'b1}),
+				.issue_operand_o(sxm_tp_issue_operand_o[HEMISPHERE_INDEX*30+:30]),
+				.issue_fifo_transpose_o(sxm_tp_issue_fifo_transpose_o[HEMISPHERE_INDEX*2+:2]),
+				.issue_cycle_o(sxm_tp_issue_cycle_o[HEMISPHERE_INDEX*64+:64]),
+				.execution_busy_i(sxm_tp_execution_busy_i[HEMISPHERE_INDEX] === 1'b1),
+				.fault_o(sxm_fault)
+			);
+
+			// Keep the existing one-cycle SRF transport hop. T/P execution is a separate consumer.
+			lpu_sxm_stream_boundary #(.T(4), .PORTS(1)) u_sxm_transport (
+				.clk_i, .rst_ni, .run_i(execution_run),
+				.east_valid_i(mem_east_valid), .east_data_i(mem_east_data),
+				.east_valid_o(sxm_east_valid), .east_data_o(sxm_east_data),
+				.west_valid_i(mxm_west_valid), .west_data_i(mxm_west_data),
+				.west_valid_o(sxm_west_valid), .west_data_o(sxm_west_data),
+				.read_sel_i('0), .write_sel_i('0), .read_valid_o(), .read_data_o(),
+				.consume_i('0), .write_valid_i('0), .write_data_i('0),
+				.conflict_o(sxm_stream_conflict)
 			);
 			assign sxm_frontend_fault[HEMISPHERE_INDEX] = sxm_fault;
 			for(genvar local_mxm_gen = 0; local_mxm_gen < 2; local_mxm_gen = local_mxm_gen + 1)begin : gen_mxm

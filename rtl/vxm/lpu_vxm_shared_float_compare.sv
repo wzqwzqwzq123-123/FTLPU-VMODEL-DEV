@@ -21,6 +21,7 @@ module lpu_vxm_shared_float_compare (
 	input logic rhs_zero_i,
 	input logic rhs_nan_i,
 
+	// magnitude_* compare absolute effective operands; ordered_* include signs, and unordered_o marks NaN participation.
 	output logic magnitude_gt_o,
 	output logic magnitude_equal_o,
 	output logic ordered_gt_o,

@@ -4,6 +4,7 @@ module lpu_vxm_shared_left_shift (
 	input logic enable_i,
 	input logic [26:0] active_mask_i,
 	input logic [26:0] value_i,
+	// Number of bit positions to shift the masked significand; not a clock delay or an element-index offset.
 	input logic [4:0] shift_i,
 	output logic [26:0] result_o
 );

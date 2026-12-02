@@ -7,16 +7,19 @@ module lpu_vxm_global_config #(
 	input logic write_valid_i,
 	input logic [CONFIG_WIDTH-1:0] write_data_i,
 	input logic commit_i,
+	// True only at the caller's quiescent configuration boundary; it qualifies commit, not Shadow writes.
 	input logic safe_i,
 
 	output logic commit_ready_o,
 	output logic apply_o,
 	output logic [CONFIG_WIDTH-1:0] apply_data_o,
+	// A Current configuration has been committed at least once since reset; this is a resident-state flag.
 	output logic config_valid_o,
 	output logic [CONFIG_WIDTH-1:0] current_config_o,
 	output logic fault_o
 );
 	logic [CONFIG_WIDTH-1:0] shadow_config_q;
+	// Shadow storage contains a written word; applying it does not consume or clear this flag.
 	logic shadow_valid_q;
 
 	// A write and commit may occur together.  In that case the newly supplied

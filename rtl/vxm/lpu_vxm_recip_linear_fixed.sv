@@ -10,7 +10,9 @@ module lpu_vxm_recip_linear_fixed (
 	input logic [1:0] data_format_i,
 	input logic [15:0] k_uq1_15_i,
 	input logic [15:0] b_uq1_15_i,
+	// Within-segment mantissa remainder as an integer; its binary scale is 2^-7/2^-10/2^-23 by operand format.
 	input logic [16:0] residual_i,
+	// Initial reciprocal approximation, before the caller's exponent restoration/Newton refinement; not an iteration count.
 	output logic [31:0] y0_o,
 	output logic range_fault_o
 );
@@ -83,6 +85,7 @@ module lpu_vxm_recip_linear_fixed (
 	logic [31:0] y0_fp32;
 	integer coefficient_fraction_bits;
 	integer input_fraction_bits;
+	// Number of coefficient bits discarded with RNE to select UQ1.9/UQ1.12/UQ1.15 precision.
 	integer coefficient_shift;
 
 	// Reduce coefficient precision, evaluate b-k*dx, round the fixed-point seed, and flag a negative interpolation.

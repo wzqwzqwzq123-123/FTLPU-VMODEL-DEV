@@ -4,14 +4,17 @@ module lpu_vxm_significand_multiplier (
 	input logic [23:0] lhs_significand_i,
 	input logic [23:0] rhs_significand_i,
 	output logic [47:0] product_o,
+	// One enable bit per cell in the {LHS byte,RHS byte} product array; this is a bitmap, not an active-cell count.
 	output logic [8:0] active_blocks_o
 );
 	import lpu_pkg::*;
 
+	// Byte views LhsByte/RhsByte name lhs_chunk/rhs_chunk; P/AlignedP name block_product/shifted_product by {LHS byte,RHS byte}.
 	logic [7:0] lhs_chunk[0:2];
 	logic [7:0] rhs_chunk[0:2];
 	logic [15:0] block_product[0:8];
 	logic [47:0] shifted_product[0:8];
+	// P22 means input byte coordinate {LHS=2,RHS=2}, the high-byte product; it is not pipeline stage 22.
 	logic [47:0] fp32_p22;
 	logic [47:0] level1_sum[0:2];
 	logic [47:0] level1_carry[0:2];
@@ -37,20 +40,20 @@ module lpu_vxm_significand_multiplier (
 	// Thus BF16 needs block 8 only, FP16 needs blocks 4/5/7/8, and FP32
 	// permits every block. Zero-valued chunks are additionally isolated.
 	always_comb begin
-		// chunk is an input significand byte [0,2], low to high; bit_base=chunk*8 selects one 8-bit numeric slice.
+		// chunk is byte coordinate i [0,2], from the least to most significant byte of each 24-bit input significand.
 		for (integer chunk = 0; chunk < 3; chunk++)begin
 			lhs_chunk[chunk] = lhs_significand_i[chunk*8+:8];
 			rhs_chunk[chunk] = rhs_significand_i[chunk*8+:8];
 		end
 
 		active_blocks_o = '0;
-		// lhs_index is the LHS byte [0,2]; it forms the outer coordinate of the 3x3 partial-product array.
+		// For an enabled cell: P[i][j]=LhsByte[i]*RhsByte[j]; a disabled cell produces zero.
 		for (integer lhs_index = 0; lhs_index < 3; lhs_index++)begin
-			// rhs_index is the RHS byte [0,2]; flat block=lhs_index*3+rhs_index, not a Lane or physical ALU index.
+			// rhs_index=j is the RHS byte coordinate; lhs_index=i is the LHS byte coordinate, not a physical Lane.
 			for (integer rhs_index = 0; rhs_index < 3; rhs_index++)begin
 				integer block;
 				logic   format_enables_block;
-				// Row-major 3x3 partial-product coordinate; block 8 is the high-byte x high-byte product.
+				// block only accesses P[i][j] in the packed implementation; P[2][2] is the high-byte x high-byte product.
 				block = lhs_index * 3 + rhs_index;
 				case (data_format_i)
 					VXM_FORMAT_BF16: format_enables_block = (lhs_index == 2) && (rhs_index == 2);
@@ -66,11 +69,16 @@ module lpu_vxm_significand_multiplier (
 	generate
 		// lhs_block elaborates the LHS byte coordinate [0,2] of the parallel 3x3 multiplier array.
 		for (genvar lhs_block = 0; lhs_block < 3; lhs_block++)begin : g_lhs
-			// rhs_block elaborates its RHS byte coordinate [0,2]; SHIFT=(lhs_block+rhs_block)*8 is the product bit weight.
+			// AlignedP[i][j]=P[i][j] << (8*(i+j)); the shared compressor tree sums these numeric bit weights.
 			for (genvar rhs_block = 0; rhs_block < 3; rhs_block++)begin : g_rhs
 				localparam integer BLOCK = lhs_block * 3 + rhs_block;
 				localparam integer SHIFT = (lhs_block + rhs_block) * 8;
-				lpu_vxm_mul8x8 u_mul8x8 ( .enable_i(active_blocks_o[BLOCK]), .lhs_i(lhs_significand_i[lhs_block*8+:8]), .rhs_i(rhs_significand_i[rhs_block*8+:8]), .product_o(block_product[BLOCK]) );
+				lpu_vxm_mul8x8 u_mul8x8 (
+					.enable_i(active_blocks_o[BLOCK]),
+					.lhs_i(lhs_significand_i[lhs_block*8+:8]),
+					.rhs_i(rhs_significand_i[rhs_block*8+:8]),
+					.product_o(block_product[BLOCK])
+				);
 				// Place each 8x8 product at its numeric bit weight; this is combinational alignment, not a pipeline stage.
 				always_comb begin
 					shifted_product[BLOCK] = {{32{1'b0}}, block_product[BLOCK]} << SHIFT;
@@ -121,21 +129,77 @@ module lpu_vxm_significand_multiplier (
 	// Level 1: group the three narrow FP16 products together.  P22 deliberately
 	// bypasses this level in FP16, while its FP32 copy participates in the
 	// complete 9 -> 6 compression.
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level1_fp16_narrow ( .a_i(shifted_product[4]), .b_i(shifted_product[5]), .c_i(shifted_product[7]), .sum_o(level1_sum[0]), .carry_o(level1_carry[0]) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level1_fp16_narrow (
+		.a_i(shifted_product[4]),
+		.b_i(shifted_product[5]),
+		.c_i(shifted_product[7]),
+		.sum_o(level1_sum[0]),
+		.carry_o(level1_carry[0])
+	);
 
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level1_fp32_p22 ( .a_i(fp32_p22), .b_i(shifted_product[0]), .c_i(shifted_product[1]), .sum_o(level1_sum[1]), .carry_o(level1_carry[1]) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level1_fp32_p22 (
+		.a_i(fp32_p22),
+		.b_i(shifted_product[0]),
+		.c_i(shifted_product[1]),
+		.sum_o(level1_sum[1]),
+		.carry_o(level1_carry[1])
+	);
 
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level1_fp32_remaining ( .a_i(shifted_product[2]), .b_i(shifted_product[3]), .c_i(shifted_product[6]), .sum_o(level1_sum[2]), .carry_o(level1_carry[2]) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level1_fp32_remaining (
+		.a_i(shifted_product[2]),
+		.b_i(shifted_product[3]),
+		.c_i(shifted_product[6]),
+		.sum_o(level1_sum[2]),
+		.carry_o(level1_carry[2])
+	);
 
 	// Level 2 completes FP16's four-to-two compression.  FP32 continues with
 	// four carry-save operands after this level.
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level2_main ( .a_i(level1_sum[0]), .b_i(level1_carry[0]), .c_i(level2_main_third), .sum_o(level2_sum[0]), .carry_o(level2_carry[0]) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level2_main (
+		.a_i(level1_sum[0]),
+		.b_i(level1_carry[0]),
+		.c_i(level2_main_third),
+		.sum_o(level2_sum[0]),
+		.carry_o(level2_carry[0])
+	);
 
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level2_fp32 ( .a_i(level1_carry[1]), .b_i(level1_sum[2]), .c_i(level1_carry[2]), .sum_o(level2_sum[1]), .carry_o(level2_carry[1]) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level2_fp32 (
+		.a_i(level1_carry[1]),
+		.b_i(level1_sum[2]),
+		.c_i(level1_carry[2]),
+		.sum_o(level2_sum[1]),
+		.carry_o(level2_carry[1])
+	);
 
 	// FP32-only levels finish 4 -> 3 -> 2 compression.  Their inactive inputs
 	// are zero in BF16/FP16 modes, so they do not switch with narrow operands.
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level3_fp32 ( .a_i(fp32_level3_a), .b_i(fp32_level3_b), .c_i(fp32_level3_c), .sum_o(level3_sum), .carry_o(level3_carry) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level3_fp32 (
+		.a_i(fp32_level3_a),
+		.b_i(fp32_level3_b),
+		.c_i(fp32_level3_c),
+		.sum_o(level3_sum),
+		.carry_o(level3_carry)
+	);
 
-	lpu_vxm_csa3_2 #( .WIDTH(48) ) u_level4_fp32 ( .a_i(level3_sum), .b_i(level3_carry), .c_i(fp32_level4_c), .sum_o(level4_sum), .carry_o(level4_carry) );
+	lpu_vxm_csa3_2 #(
+		.WIDTH(48)
+	) u_level4_fp32 (
+		.a_i(level3_sum),
+		.b_i(level3_carry),
+		.c_i(fp32_level4_c),
+		.sum_o(level4_sum),
+		.carry_o(level4_carry)
+	);
 endmodule

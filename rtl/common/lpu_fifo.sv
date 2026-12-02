@@ -5,14 +5,17 @@ module lpu_fifo #(
 	input logic clk_i,
 	input logic rst_ni,
 
+	// Producer-side handshake and input entry.
 	input logic enqueue_valid_i,
 	output logic enqueue_ready_o,
 	input logic [DATA_WIDTH-1:0] enqueue_data_i,
 
+	// Consumer-side handshake and FIFO head.
 	output logic dequeue_valid_o,
 	input logic dequeue_ready_i,
 	output logic [DATA_WIDTH-1:0] dequeue_data_o,
 
+	// Current stored-entry count.
 	output logic [$clog2(DEPTH+1)-1:0] level_o
 );
 	localparam integer PTR_WIDTH = (DEPTH <= 1) ? 1 : $clog2(DEPTH);

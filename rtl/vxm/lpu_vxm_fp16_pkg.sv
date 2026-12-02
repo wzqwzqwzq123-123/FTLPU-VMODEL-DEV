@@ -1,3 +1,4 @@
+// Sixteen-bit arithmetic operands are encoded FP16; integer conversions and significand helpers use separate numeric units.
 package lpu_vxm_fp16_pkg;
 	localparam logic [15:0] FP16_CANONICAL_NAN = 16'h7e00;
 	localparam logic [15:0] FP16_ONE = 16'h3c00;
@@ -30,6 +31,7 @@ package lpu_vxm_fp16_pkg;
 		end
 	endfunction
 
+	// distance is a numeric bit-shift count; discarded bits are reduced into the result's sticky LSB.
 	function automatic logic [13:0] shift_right_sticky14(input logic [13:0] value, input integer distance);
 		logic [13:0] shifted;
 		logic sticky;
@@ -474,6 +476,7 @@ package lpu_vxm_fp16_pkg;
 		end
 	endfunction
 
+	// exponent_delta is a signed power-of-two scale adjustment, not an encoded exponent or cycle delta.
 	function automatic logic [15:0] fp16_scale_pow2_ftz(input logic [15:0] value_in, input integer exponent_delta);
 		logic [15:0] value;
 		integer exponent;

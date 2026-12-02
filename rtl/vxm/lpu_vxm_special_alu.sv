@@ -1,4 +1,5 @@
 module lpu_vxm_special_alu #(
+	// Physical ALU capability code: NONE, EXP, or RECIP_RSQRT; this is not an operation count.
 	parameter integer SPECIAL_KIND = lpu_pkg::VXM_SPECIAL_NONE,
 	parameter integer LUT_BANK_COUNT = 3,
 	parameter integer LUT_ENTRY_COUNT = 64,
@@ -30,6 +31,7 @@ module lpu_vxm_special_alu #(
 	input logic lut_read_valid_i,
 	input logic [15:0] lut_read_k_i,
 	input logic [15:0] lut_read_b_i,
+	// Packed Log row {ln(c) UQ0.28,1/c UQ1.21}; these 50 bits are coefficients, not an FP32 result.
 	input logic [49:0] lut_read_log_i,
 
 	output logic ready_o,
@@ -296,11 +298,14 @@ module lpu_vxm_special_alu #(
 	logic request_reciprocal_newton;
 	logic request_rsqrt_newton;
 	logic [LUT_BANK_WIDTH-1:0] request_bank;
+	// Range-reduced numeric operand: EXP residual x-n*ln(2), RECIP mantissa in [1,2), or RSQRT mantissa in [1,4).
 	logic [31:0] request_local_input;
 	logic [31:0] request_direct_result;
 	logic request_multiplier_sign;
+	// Signed power-of-two scale restored after EXP/RSQRT approximation; not a clock age or biased exponent field.
 	integer request_result_exponent;
 	logic request_reciprocal_dual_exponent;
+	// Candidate biased output exponents for a RECIP seed normalized as 1.x versus 0.5..1.
 	logic signed [9:0] request_reciprocal_unity_exponent;
 	logic signed [9:0] request_reciprocal_fraction_exponent;
 	logic request_configured;
@@ -488,7 +493,16 @@ module lpu_vxm_special_alu #(
 		end
 	end
 
-	lpu_vxm_special_coefficient_multiplier u_exp_coefficient_multiplier ( .enable_i(special_coefficient_multiply_enable), .data_format_i(special_coefficient_multiply_format), .coefficient_i(special_coefficient_multiply_uq), .offset_i(special_coefficient_multiply_uq), .value_i(special_coefficient_multiply_value), .coefficient_value_o(special_coefficient_value), .offset_value_o(), .product_o(special_coefficient_product) );
+	lpu_vxm_special_coefficient_multiplier u_exp_coefficient_multiplier (
+		.enable_i(special_coefficient_multiply_enable),
+		.data_format_i(special_coefficient_multiply_format),
+		.coefficient_i(special_coefficient_multiply_uq),
+		.offset_i(special_coefficient_multiply_uq),
+		.value_i(special_coefficient_multiply_value),
+		.coefficient_value_o(special_coefficient_value),
+		.offset_value_o(),
+		.product_o(special_coefficient_product)
+	);
 
 	// Enable RECIP or RSQRT interpolation only for the matching tagged LUT return.
 	always_comb begin
@@ -496,19 +510,61 @@ module lpu_vxm_special_alu #(
 		rsqrt_linear_enable = read_meta_valid_q && read_meta_lookup_q && lut_read_valid_i && read_meta_rsqrt_q;
 	end
 
-	lpu_vxm_recip_linear_fixed u_recip_linear_fixed ( .enable_i(reciprocal_linear_enable), .data_format_i(read_meta_format_q), .k_uq1_15_i(lut_read_k_i), .b_uq1_15_i(lut_read_b_i), .residual_i(read_meta_reciprocal_residual_q), .y0_o(reciprocal_linear_y0), .range_fault_o(reciprocal_linear_fault) );
+	lpu_vxm_recip_linear_fixed u_recip_linear_fixed (
+		.enable_i(reciprocal_linear_enable),
+		.data_format_i(read_meta_format_q),
+		.k_uq1_15_i(lut_read_k_i),
+		.b_uq1_15_i(lut_read_b_i),
+		.residual_i(read_meta_reciprocal_residual_q),
+		.y0_o(reciprocal_linear_y0),
+		.range_fault_o(reciprocal_linear_fault)
+	);
 
-	lpu_vxm_rsqrt_linear_fixed u_rsqrt_linear_fixed ( .enable_i(rsqrt_linear_enable), .data_format_i(read_meta_format_q), .k_uq1_15_i(lut_read_k_i), .b_uq1_15_i(lut_read_b_i), .residual_i(read_meta_rsqrt_residual_q), .y0_o(rsqrt_linear_y0), .range_fault_o(rsqrt_linear_fault) );
+	lpu_vxm_rsqrt_linear_fixed u_rsqrt_linear_fixed (
+		.enable_i(rsqrt_linear_enable),
+		.data_format_i(read_meta_format_q),
+		.k_uq1_15_i(lut_read_k_i),
+		.b_uq1_15_i(lut_read_b_i),
+		.residual_i(read_meta_rsqrt_residual_q),
+		.y0_o(rsqrt_linear_y0),
+		.range_fault_o(rsqrt_linear_fault)
+	);
 
-	lpu_vxm_fp32_newton_multiplier u_recip_newton_multiply_stage1 ( .enable_i((add_valid_q && add_reciprocal_newton_q) || log_multiply_enable), .lhs_i(log_multiply_enable ? log_multiply_lhs : add_reciprocal_m_q), .rhs_i(log_multiply_enable ? log_multiply_rhs : add_result_q), .product_o(reciprocal_newton_stage1_product) );
+	lpu_vxm_fp32_newton_multiplier u_recip_newton_multiply_stage1 (
+		.enable_i((add_valid_q && add_reciprocal_newton_q) || log_multiply_enable),
+		.lhs_i(log_multiply_enable ? log_multiply_lhs : add_reciprocal_m_q),
+		.rhs_i(log_multiply_enable ? log_multiply_rhs : add_result_q),
+		.product_o(reciprocal_newton_stage1_product)
+	);
 
-	lpu_vxm_fp32_newton_multiplier u_recip_newton_multiply_stage2 ( .enable_i(reciprocal_correction_valid_q), .lhs_i(reciprocal_correction_seed_q), .rhs_i(reciprocal_correction_q), .product_o(reciprocal_newton_stage2_product) );
+	lpu_vxm_fp32_newton_multiplier u_recip_newton_multiply_stage2 (
+		.enable_i(reciprocal_correction_valid_q),
+		.lhs_i(reciprocal_correction_seed_q),
+		.rhs_i(reciprocal_correction_q),
+		.product_o(reciprocal_newton_stage2_product)
+	);
 
-	lpu_vxm_fp32_newton_multiplier u_rsqrt_newton_square ( .enable_i(add_valid_q && add_rsqrt_newton_q), .lhs_i(add_result_q), .rhs_i(add_result_q), .product_o(rsqrt_square_product) );
+	lpu_vxm_fp32_newton_multiplier u_rsqrt_newton_square (
+		.enable_i(add_valid_q && add_rsqrt_newton_q),
+		.lhs_i(add_result_q),
+		.rhs_i(add_result_q),
+		.product_o(rsqrt_square_product)
+	);
 
-	lpu_vxm_fp32_rsqrt_correction u_rsqrt_newton_correction ( .enable_i(rsqrt_square_valid_q), .m_i(rsqrt_square_m_q), .y_squared_i(rsqrt_y_squared_q), .correction_o(rsqrt_correction_value), .range_fault_o(rsqrt_correction_fault) );
+	lpu_vxm_fp32_rsqrt_correction u_rsqrt_newton_correction (
+		.enable_i(rsqrt_square_valid_q),
+		.m_i(rsqrt_square_m_q),
+		.y_squared_i(rsqrt_y_squared_q),
+		.correction_o(rsqrt_correction_value),
+		.range_fault_o(rsqrt_correction_fault)
+	);
 
-	lpu_vxm_fp32_newton_multiplier u_rsqrt_newton_final_multiply ( .enable_i(rsqrt_correction_valid_q), .lhs_i(rsqrt_correction_seed_q), .rhs_i(rsqrt_correction_q), .product_o(rsqrt_final_product) );
+	lpu_vxm_fp32_newton_multiplier u_rsqrt_newton_final_multiply (
+		.enable_i(rsqrt_correction_valid_q),
+		.lhs_i(rsqrt_correction_seed_q),
+		.rhs_i(rsqrt_correction_q),
+		.product_o(rsqrt_final_product)
+	);
 
 	// Accept a new Special request only after every internal continuation and Log transaction has drained.
 	always_comb begin

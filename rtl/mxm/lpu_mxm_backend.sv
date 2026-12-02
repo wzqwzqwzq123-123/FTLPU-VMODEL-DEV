@@ -48,7 +48,7 @@ module lpu_mxm_backend #(
     launch_instruction[1:0],launch_instruction[INSTRUCTION_BITS-1]);
   wire launch_fire=launch_i && launch_ready_o;
   wire pop=launch_fire && head_valid;
-  wire queue_enqueue=enqueue_valid_i && !(direct && launch_ready_o);
+  wire queue_enqueue=enqueue_valid_i && !direct;
   wire [COLS*INSTRUCTION_BITS-1:0] column_command;
   wire [COLS-1:0] column_fault;
   logic control_fault_q;

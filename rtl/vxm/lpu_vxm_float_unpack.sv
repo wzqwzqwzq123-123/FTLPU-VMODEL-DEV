@@ -7,10 +7,13 @@ module lpu_vxm_float_unpack (
 	input logic [1:0] data_format_i,
 	input logic [31:0] value_i,
 
+	// Recognized FP16/BF16/FP32 format, independent of transaction valid; no input handshake exists in this helper.
 	output logic format_valid_o,
 	output logic sign_o,
+	// Format-native biased exponent and fraction fields, right-aligned without the implicit leading significand bit.
 	output logic [7:0] exponent_o,
 	output logic [22:0] fraction_o,
+	// Effective arithmetic zero includes original subnormals under DAZ; was_subnormal_o retains that distinction.
 	output logic effective_zero_o,
 	output logic was_subnormal_o,
 	output logic is_normal_o,

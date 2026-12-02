@@ -222,7 +222,9 @@ module lpu_mem_srf_integration #(
     if (!lpu_native_config_pkg::profile_valid(P_LPU_PROFILE))
       $fatal(1, "illegal MEM P_LPU_PROFILE");
     if ((F % G) != 0 ||
-        MEM_BOUNDARIES > 14 || COLUMNS != 16 || (T != 2 && T != 4 && T != 8) ||
+		MEM_BOUNDARIES > 14 ||
+		(COLUMNS != MEM_BOUNDARIES && COLUMNS != 16) ||
+		(T != 2 && T != 4 && T != 8) ||
         STREAMS != 32 || SEGMENT_BITS != 64 || LOCAL_PRODUCERS < 2 ||
         LOCAL_CONSUMERS < 1) begin
       $fatal(1, "lpu_mem_srf_integration parameter contract violation");

@@ -9,6 +9,7 @@
 // two physical demand points explicit for DC.
 module lpu_vxm_fp32_newton_multiplier (
 	input logic enable_i,
+	// IEEE FP32 operand bit patterns; the module is combinational despite its use at a named Newton pipeline step.
 	input logic [31:0] lhs_i,
 	input logic [31:0] rhs_i,
 	output logic [31:0] product_o

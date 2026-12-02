@@ -20,6 +20,7 @@ module lpu_vxm_shared_float_adder (
 	input logic rhs_zero_i,
 	input logic rhs_inf_i,
 	input logic rhs_nan_i,
+	// Effective absolute LHS >= RHS from the shared comparator, used to order significands before subtraction.
 	input logic lhs_magnitude_ge_i,
 	output logic [31:0] result_o
 );
@@ -48,6 +49,7 @@ module lpu_vxm_shared_float_adder (
 	logic [7:0] small_alignment_exponent;
 	logic [22:0] lhs_fraction;
 	logic [22:0] rhs_fraction;
+	// Actual active bit count including hidden/fraction/GRS bits: BF16=11, FP16=14, FP32=27; not a format code.
 	logic [5:0] significand_width;
 	logic [26:0] active_mask;
 	logic high_group_enable;
@@ -63,10 +65,12 @@ module lpu_vxm_shared_float_adder (
 	logic sign_small;
 	logic magnitude_subtract;
 	logic normal_arithmetic_enable;
+	// Exponent difference expressed as a right-shift bit count for the smaller significand, not a time interval.
 	logic [7:0] exponent_distance;
 	logic near_subtract;
 	logic [4:0] near_leading_zeros;
 	logic near_result_zero;
+	// Left-shift bit count restoring the leading one after magnitude subtraction.
 	logic [4:0] subtract_shift;
 	logic [26:0] subtract_normalized;
 
@@ -104,15 +108,35 @@ module lpu_vxm_shared_float_adder (
 
 	// The single shared 14+13 significand add/subtract datapath. The active
 	// mask is 11 bits for BF16, 14 for FP16 and 27 for FP32.
-	lpu_vxm_segmented_addsub u_significand_addsub ( .enable_i(normal_arithmetic_enable), .subtract_i(magnitude_subtract), .high_enable_i(high_group_enable), .active_mask_i(active_mask), .lhs_i(significand_big), .rhs_i(aligned_small), .result_o(arithmetic_result) );
+	lpu_vxm_segmented_addsub u_significand_addsub (
+		.enable_i(normal_arithmetic_enable),
+		.subtract_i(magnitude_subtract),
+		.high_enable_i(high_group_enable),
+		.active_mask_i(active_mask),
+		.lhs_i(significand_big),
+		.rhs_i(aligned_small),
+		.result_o(arithmetic_result)
+	);
 
 	// Only close-magnitude subtraction can need more than one left shift.
 	assign near_subtract = normal_arithmetic_enable && magnitude_subtract && (exponent_distance <= 8'd1);
-	lpu_vxm_grouped_lzc u_near_lzc ( .enable_i(near_subtract), .active_width_i(significand_width), .value_i(arithmetic_result[26:0]), .shift_o(near_leading_zeros), .zero_o(near_result_zero) );
+	lpu_vxm_grouped_lzc u_near_lzc (
+		.enable_i(near_subtract),
+		.active_width_i(significand_width),
+		.value_i(arithmetic_result[26:0]),
+		.shift_o(near_leading_zeros),
+		.zero_o(near_result_zero)
+	);
 
 	// The same 27-bit shift network serves all three formats. Unused high
 	// bits are zeroed before the shift; only the active result bits are used.
-	lpu_vxm_shared_left_shift u_subtract_left_shift ( .enable_i(normal_arithmetic_enable && magnitude_subtract), .active_mask_i(active_mask), .value_i(arithmetic_result[26:0]), .shift_i(subtract_shift), .result_o(subtract_normalized) );
+	lpu_vxm_shared_left_shift u_subtract_left_shift (
+		.enable_i(normal_arithmetic_enable && magnitude_subtract),
+		.active_mask_i(active_mask),
+		.value_i(arithmetic_result[26:0]),
+		.shift_i(subtract_shift),
+		.result_o(subtract_normalized)
+	);
 
 	// Classification is owned by the two common unpackers. Zero (including
 	// DAZ), Inf and NaN bypass the normal significand datapath entirely.

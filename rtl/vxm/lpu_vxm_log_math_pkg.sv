@@ -17,6 +17,7 @@ package lpu_vxm_log_math_pkg;
 
 	// One signed 48-bit, 40-fraction-bit restoration accumulator, with RNE
 	// normalization into FP32. Small near-one results bypass this fixed scale.
+	// The input integer represents a real value scaled by 2**(-fraction_bits); fraction_bits locates the binary point.
 	function automatic logic [31:0] log_fixed_to_fp32(input logic signed [47:0] value, input integer fraction_bits);
 		logic sign;
 		logic [47:0] magnitude, retained, mask, remainder, halfway;
@@ -68,6 +69,7 @@ package lpu_vxm_log_math_pkg;
 		end
 	endfunction
 
+	// Convert an encoded FP32 number to signed fixed-point with 40 fractional bits for Log restoration arithmetic.
 	function automatic logic signed [47:0] log_fp32_to_q40(input logic [31:0] value);
 		logic [47:0] magnitude, remainder, halfway, mask;
 		logic [23:0] significand;

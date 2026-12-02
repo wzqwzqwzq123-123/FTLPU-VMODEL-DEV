@@ -2,6 +2,7 @@ module lpu_vxm_execution_stage #(
 	parameter integer LOCAL_QUEUE = 0,
 	parameter integer PHYSICAL_STAGE = LOCAL_QUEUE,
 	parameter integer SPECIAL_KIND = lpu_pkg::VXM_SPECIAL_NONE,
+	// Storage bits per Lane operand/result; FP16/BF16 occupy low 16 bits rather than shrinking this container.
 	parameter integer CONTAINER_WIDTH = 32,
 	parameter integer LUT_BANK_COUNT = 3,
 	parameter integer LUT_ENTRY_COUNT = 64,
@@ -13,6 +14,7 @@ module lpu_vxm_execution_stage #(
 
 	input logic instruction_valid_i,
 	input logic [lpu_pkg::VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] instruction_i,
+	// Encoding 0/1/2 chooses 2/4/8 physical ALUs per chain; not the number of registered pipeline stages.
 	input logic [1:0] chain_length_i,
 	input logic [1:0] compute_dtype_i,
 	input logic [1:0] lhs_dtype_i,
@@ -50,6 +52,7 @@ module lpu_vxm_execution_stage #(
 	input logic [49:0] lut_read_log_i,
 
 	output logic input_ready_o,
+	// One request actually entered this Lane's ALU and its metadata slot; a presented instruction alone is insufficient.
 	output logic request_accepted_o,
 	output logic result_valid_o,
 	output logic [CONTAINER_WIDTH-1:0] result_value_o,

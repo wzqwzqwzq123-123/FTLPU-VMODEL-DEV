@@ -40,12 +40,15 @@ module lpu_mxm_fp32_add_pipe #(
     logic [63:0] shifted;
     big_operand = lhs_i[30:0] >= rhs_i[30:0] ? lhs_i : rhs_i;
     small_operand = lhs_i[30:0] >= rhs_i[30:0] ? rhs_i : lhs_i;
+    //NaN:exponent = 8'b1111_1111, fraction != 0
     lhs_nan = (&lhs_i[30:23]) && (|lhs_i[22:0]);
     rhs_nan = (&rhs_i[30:23]) && (|rhs_i[22:0]);
+    //Inf:exponent = 8'b1111_1111, fraction = 0
     lhs_inf = (&lhs_i[30:23]) && !(|lhs_i[22:0]);
     rhs_inf = (&rhs_i[30:23]) && !(|rhs_i[22:0]);
     direct_d = 1'b1;
     direct_result_d = FP32_QNAN;
+    //if output is nan or inf
     if (lhs_nan || rhs_nan || (lhs_inf && rhs_inf && lhs_i[31] != rhs_i[31]))
       direct_result_d = FP32_QNAN;
     else if (lhs_inf) direct_result_d = lhs_i;
@@ -55,6 +58,7 @@ module lpu_mxm_fp32_add_pipe #(
     else if (!(|lhs_i[30:0])) direct_result_d = rhs_i;
     else if (!(|rhs_i[30:0])) direct_result_d = lhs_i;
     else direct_d = 1'b0;
+    //to unify the exponent
     big_exponent = big_operand[30:23] == 0 ? 1 : int'(big_operand[30:23]);
     small_exponent = small_operand[30:23] == 0 ? 1 : int'(small_operand[30:23]);
     distance = big_exponent - small_exponent;

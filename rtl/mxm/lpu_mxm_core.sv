@@ -10,24 +10,31 @@ module lpu_mxm_core #(
   localparam integer BANK_ROW_BITS=lpu_mxm_config_pkg::ACCUMULATOR_DEPTH/2>1?$clog2(lpu_mxm_config_pkg::ACCUMULATOR_DEPTH/2):1
 ) (
   input logic clk_i,rst_ni,run_i,
+
   input logic compute_enqueue_valid_i,compute_launch_i,
   input lpu_mxm_isa_pkg::compute_instruction_t compute_instruction_i,
   output wire compute_enqueue_ready_o,compute_launch_ready_o,
+
   input logic load_enqueue_valid_i,load_launch_i,
   input lpu_mxm_isa_pkg::load_instruction_t load_instruction_i,
   output wire load_enqueue_ready_o,load_launch_ready_o,
+
   input logic param_load_enqueue_valid_i,param_load_launch_i,
   input lpu_mxm_isa_pkg::param_load_instruction_t param_load_instruction_i,
   output wire param_load_enqueue_ready_o,param_load_launch_ready_o,
+
   input logic dequant_enqueue_valid_i,dequant_launch_i,
   input lpu_mxm_isa_pkg::dequant_instruction_t dequant_instruction_i,
   output wire dequant_enqueue_ready_o,dequant_launch_ready_o,
+
   output wire [ROWS-1:0] param_load_row_valid_o,dequant_row_valid_o,
   output wire [ROWS*lpu_mxm_isa_pkg::PARAM_LOAD_INSTRUCTION_BITS-1:0] param_load_row_instruction_o,
   output wire [ROWS*lpu_mxm_isa_pkg::DEQUANT_INSTRUCTION_BITS-1:0] dequant_row_instruction_o,
+
   input logic backend_enqueue_valid_i,backend_launch_i,
   input lpu_mxm_backend_isa_pkg::backend_instruction_t backend_instruction_i,
   output wire backend_enqueue_ready_o,backend_launch_ready_o,
+  
   input logic [ROWS-1:0] activation_valid_i,
   input logic [ROWS*TERMS*16-1:0] activation_i,
   input logic [ROWS*lpu_mxm_config_pkg::WEIGHT_STREAM_COUNT*TERMS-1:0] weight_stream_valid_i,

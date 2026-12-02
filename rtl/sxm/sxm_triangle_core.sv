@@ -3,6 +3,7 @@
 // Mode 0/1 selects matrix/vector, dtype 0/1 selects BF16/FP32; each source captures the low 256 bits.
 module sxm_triangle_core #(
 	parameter integer T = 4,
+	// Timestamp width in bits; timer/due comparisons use this wrapping cycle-counter domain.
 	parameter integer TIMER_BITS = 16,
 	localparam integer TW = $clog2(T)
 ) (
@@ -12,10 +13,14 @@ module sxm_triangle_core #(
 	// A job samples its format and maps only while all sources are idle and fault-free.
 	input wire job_valid_i,
 	output wire job_ready_o,
+	// mode_i: 0=full-matrix transpose, 1=vector permutation; dtype_i: 0=BF16, 1=FP32.
 	input wire [1:0] mode_i,
 	input wire [1:0] dtype_i,
+	// Total full matrices in mode 0, or total vector rows per source Tile in mode 1; zero is rejected.
 	input wire [15:0] count_i,
+	// Per physical output Tile/Lane, select an input block-local row (matrix) or input Lane (vector).
 	input wire [T*24-1:0] lane_map_i,
+	// Logical input block-row position -> physical output Tile; vector mode uses the source Tile as logical position.
 	input wire [T*TW-1:0] tile_map_i,
 
 	// Each accepted source beat contains eight 32-bit lane containers.
@@ -30,7 +35,8 @@ module sxm_triangle_core #(
 	output reg [T-1:0] block_fp32_o,
 	output reg [T-1:0] block_vector_o,
 	output reg [T*2048-1:0] block_data_o,
-	output reg [T*16-1:0] block_matrix_o,
+	// Zero-based batch matrix id, or vector id in vector mode; not the configured count_i total.
+	output reg [T*16-1:0] block_matrix_o,//id of a 8 × 8 FP32 block in all 16 blocks of a 32 × 32 matrix
 	output reg [T*TW-1:0] block_column_o,
 	output wire busy_o,
 	output wire fault_o
@@ -39,6 +45,7 @@ module sxm_triangle_core #(
 	// Resident job configuration and the count of accepted output blocks.
 	reg active_q, fault_q, fp32_q;
 	reg [1:0] mode_q;
+	// Immutable job total in the selected mode; sent_q, not count_q, tracks completed output blocks.
 	reg [15:0] count_q;
 	reg [T*24-1:0] lane_q;
 	reg [T*TW-1:0] tile_q;
@@ -55,6 +62,7 @@ module sxm_triangle_core #(
 	wire [T*2048-1:0] source_data;
 	reg config_ok, collision_now;
 	// i/j index logical Tile-map entries; ci/cj index distinct physical source Tiles, not matrix rows.
+	// nfire is this cycle's number of accepted destination blocks [0,T], added once to the job's sent_q total.
 	integer i, j, nfire, ci, cj;
 
 	assign fault_o = fault_q || (|source_fault) || collision_now;
@@ -67,7 +75,7 @@ module sxm_triangle_core #(
 		// Compare unordered source pairs: ci=0..T-1, cj=ci+1..T-1 skips self/reversed pairs.
 		for(ci = 0; ci < T; ci = ci + 1)begin
 			for(cj = ci + 1; cj < T; cj = cj + 1)begin
-				// source_dest packs one TW-bit physical destination Tile index per source; bases are ci*TW/cj*TW bits.
+				// Dest[ci]==Dest[cj] compares source_dest viewed as one physical destination Tile per input source.
 				if(source_valid[ci] && source_valid[cj] && source_dest[ci*TW+:TW] == source_dest[cj*TW+:TW])begin
 					collision_now = 1;
 				end
@@ -162,8 +170,11 @@ module sxm_triangle_core #(
 		// D is this source's slot count; wr_q/rd_q select slots 0..D-1, not matrix rows or columns.
 		// Payload arrays remain unreset; occupancy and completion bits guard their use.
 		reg [31:0] data_q[0:D-1][0:7][0:7]; // [slot][input row][lane]
+		// occupied marks an allocated slot; complete additionally means its final required input row has arrived.
 		reg [D-1:0] occupied_q, complete_q;
+		// Per-slot absolute due timestamp in timer_q's wrapping cycle domain, not a remaining-cycle count.
 		reg [TIMER_BITS-1:0] due_q[0:D-1];
+		// Per-slot physical destination Tile and zero-based full-matrix/vector id retained from the first input row.
 		reg [TW-1:0] dest_q[0:D-1];
 		reg [15:0] matrix_q[0:D-1];
 		reg [PW-1:0] wr_q, rd_q;
@@ -179,7 +190,7 @@ module sxm_triangle_core #(
 		wire [TW-1:0] a_now = (mode_q == 0) ? TW'(received_q >> 3) : TW'(source_index);
 		// matrix_now is the batch matrix id floor(received_q/(8*T)); vector mode uses the accepted vector id.
 		wire [15:0] matrix_now = (mode_q == 0) ? 16'(received_q/(8*T)) : 16'(received_q);
-		// dest_now is the physical OUTPUT Tile after permutation: tile_q[logical_tile], packed at a_now*TW bits.
+		// TileMap=tile_q as a logical-position array; dest_now=TileMap[a_now] is the physical OUTPUT Tile.
 		wire [TW-1:0] dest_now = tile_q[int'(a_now)*TW+:TW];
 
 		// fire marks the exact due cycle; take additionally requires a fault-free destination handshake.
@@ -192,7 +203,8 @@ module sxm_triangle_core #(
 		assign source_valid[source_index] = fire;
 		assign source_fp32[source_index] = fp32_q;
 		assign source_vector[source_index] = (mode_q == 1);
-		// Metadata bases are source_index*TW/16 bits; source_column retains the INPUT block-column id (OUTPUT block row after transpose).
+		// SourceDest[s]=dest_q[rd_q], SourceColumn[s]=s, SourceMatrix[s]=matrix_q[rd_q] for source s=source_index.
+		// These views name source_dest/source_column/source_matrix; the column tag retains the INPUT block-column id.
 		assign source_dest[source_index*TW+:TW] = dest_q[rd_q];
 		assign source_column[source_index*TW+:TW] = TW'(source_index);
 		assign source_matrix[source_index*16+:16] = matrix_q[rd_q];
@@ -204,16 +216,18 @@ module sxm_triangle_core #(
 		// For the block captured at logical input block row a and source s: Output[8*s+q][8*a+l]=Input[8*a+g(l)][8*s+q].
 		for(genvar q = 0; q < 8; q = q + 1)begin : g_row
 			for(genvar l = 0; l < 8; l = l + 1)begin : g_lane
-				// lane_q packs [physical output Tile][output Lane][3-bit input index]: Tile stride 24=8*3 bits.
+				// LaneMap=lane_q viewed by {physical output Tile,output Lane}; g=LaneMap[dest_q[rd_q]][l].
 				wire [2:0] g = lane_q[int'(dest_q[rd_q])*24+l*3+:3];
-				// Output bit base = source*2048 + (output_row*8 + output_lane)*32; +:32 selects one element.
-				// Matrix: output[q][l]=input[g][q]. Vector: output[0][l]=input[0][g], with all other rows zero.
+				// SourceBlock=source_data viewed by {source,output row,output Lane}; Stored=data_q[slot][input row][input Lane].
+				// Matrix: SourceBlock[s][q][l]=Stored[rd_q][g][q]. Vector: SourceBlock[s][0][l]=Stored[rd_q][0][g].
+				// s=source_index; vector rows q>0 are zero, and the due-slot/valid rules select when this block may transfer.
 				assign source_data[source_index*2048+(q*8+l)*32+:32] = (mode_q == 1) ? ((q == 0) ? data_q[rd_q][0][g] : 32'b0) : data_q[rd_q][g][q];
 			end
 		end
 
 		// k resets slot metadata (0..D-1); r/l select INPUT block row/column (0..7) during capture.
 		integer k, r, l;
+		// One captured input element in a 32-bit container; BF16 uses only [15:0].
 		reg [31:0] word_in;
 		// Retire before capture so a same-edge capture can repopulate the just-released slot.
 		always @(posedge clk_i) begin
@@ -262,8 +276,9 @@ module sxm_triangle_core #(
 					for(r = 0; r < 8; r = r + 1)begin
 						if(r == int'(row_now))begin
 							for(l = 0; l < 8; l = l + 1)begin
-								// cap_data_i packs [source][32-bit input Lane]; 2048 bits/source, but only its low 8*32 bits carry this row.
-								// source_index*2048 + l*32 is a BIT offset; data_q stores [slot][INPUT row r][INPUT column/Lane l].
+								// At an accepted capture: Stored[wr_q][r][l] <- Capture[source_index][l], where r=row_now.
+								// Capture is cap_data_i's eight 32-bit Lane containers per source; the rest of each 2048-bit slice is unused.
+								// FP32 stores the full element; BF16 stores {16'b0,Capture[source_index][l][15:0]}.
 								word_in = cap_data_i[source_index*2048+l*32+:32];
 								data_q[wr_q][r][l] <= fp32_q ? word_in : {16'b0, word_in[15:0]};
 							end
@@ -296,7 +311,8 @@ module sxm_triangle_core #(
 					block_valid_o[d] = 1;
 					block_fp32_o[d] = source_fp32[s];
 					block_vector_o[d] = source_vector[s];
-					// Copy one complete 2048-bit block s->d; matrix and block-column tags use 16/TW bits per Tile.
+					// Fault-free due source s routes Block[d][q][l]=SourceBlock[s][q][l], with d=SourceDest[s].
+					// Block=block_data_o, SourceBlock=source_data; matrix/column tags follow the same source-to-Tile mapping.
 					block_data_o[d*2048+:2048] = source_data[s*2048+:2048];
 					block_matrix_o[d*16+:16] = source_matrix[s*16+:16];
 					block_column_o[d*TW+:TW] = source_column[s*TW+:TW];

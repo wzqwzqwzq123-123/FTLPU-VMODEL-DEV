@@ -8,6 +8,7 @@ module lpu_sxm_writetap_completion #(
 	input wire rst_ni,
 	input wire job_valid_i,
 	input wire fp32_i,
+	// Total full matrices in the accepted job; used to derive expected Stream segments, not to label individual blocks.
 	input wire [15:0] matrices_i,
 
 	// Admission and drain status cover both SXM engines and all four target MEM groups.
@@ -22,9 +23,8 @@ module lpu_sxm_writetap_completion #(
 	input wire transport_fault,
 	input wire [31:0] read_issue_valid_i,
 
-	// wi/wc pack [group 0..3][bank/Stream position 0..7], with 1 valid bit / 32 command bits per slot.
-	// target/target_addr pack [group][physical Tile], with 1 valid bit / 15 SRAM row-address bits per entry.
-	// tap_data_valid_i/tap_sample_o pack [group][bank][physical Tile], Tile varying fastest.
+	// Comment-only views: Command[g][b]=wc's 32-bit word, CommandValid[g][b]=wi, Target[g][t]=target.
+	// TargetRow[g][t]=target_addr's SRAM row; TapDataValid[g][b][t]/TapSample[g][b][t] view tap_data_valid_i/tap_sample_o.
 	// wi/wc carry group launch commands; target metadata identifies taps expected this cycle.
 	input wire [31:0] wi,
 	input wire [1023:0] wc,
@@ -35,15 +35,20 @@ module lpu_sxm_writetap_completion #(
 	output wire start,
 	output wire busy_o,
 	output wire fault_o,
+	// A job is admitted but not yet fully drained; this includes transport/MEM work after the Triangle core goes idle.
 	output reg pending_q,
+	// Sticky protocol/accounting fault; monitor_bad is the current combinational command/tap mismatch.
 	output reg bad_q,
 	output reg monitor_bad,
 	output wire [32*T-1:0] tap_sample_o,
+	// Cumulative accepted byte-Stream segments for this job; one segment carries one byte across eight Lanes.
 	output reg [31:0] committed_segments_o,
+	// One-cycle successful job-retirement pulse after the engines, MEM and command metadata drain.
 	output reg done_o
 );
 	// expected_q counts byte-stream segments, not matrices or issued commands.
 	reg [31:0] expected_q;
+	// Monitor[g][t] denotes monitor_word's command and monitor_valid's flag at {MEM group,physical Tile}.
 	wire [4*T-1:0] monitor_valid;
 	wire [4*T*32-1:0] monitor_word;
 
@@ -58,14 +63,14 @@ module lpu_sxm_writetap_completion #(
 	for(genvar monitor_group = 0; monitor_group < 4; monitor_group = monitor_group + 1)begin : g_monitor
 		for(genvar monitor_tile = 0; monitor_tile < T; monitor_tile = monitor_tile + 1)begin : g_tile
 			if(monitor_tile == 0)begin
-				// Observe bank 0's representative command: 8 valids and 8*32=256 command bits per group.
+				// Monitor[g][0]=Command[g][0], with the matching valid; bank zero represents the group's common row metadata.
 				assign monitor_valid[monitor_group*T+monitor_tile] = wi[monitor_group*8];
 				assign monitor_word[(monitor_group*T+monitor_tile)*32+:32] = wc[monitor_group*256+:32];
 			end
 			else begin
 				reg valid_q;
 				reg [31:0] word_q;
-				// Capture metadata only; SRF continues to own and transport the payload.
+				// On the clock edge: Monitor[g][t] <- Monitor[g][t-1], including valid; SRF transports the payload separately.
 				always @(posedge clk_i) begin
 					if(!rst_ni)begin
 						valid_q <= 0;
@@ -80,10 +85,10 @@ module lpu_sxm_writetap_completion #(
 				assign monitor_word[(monitor_group*T+monitor_tile)*32+:32] = word_q;
 			end
 
-			// monitor_bank selects a MEM-local bank/Stream position (0..7); flat tap index=(group*8+bank)*T+Tile.
+			// monitor_bank selects the bank axis b [0,7] of the {MEM group g,bank b,physical Tile t} tap view.
 			// Count a tap only when a valid in-range WriteTap command meets actual SRF data.
 			for(genvar monitor_bank = 0; monitor_bank < 8; monitor_bank = monitor_bank + 1)begin : g_tap
-				// monitor_word packs [group][Tile][32-bit command], so (group*T+Tile)*32 is a BIT offset.
+				// TapSample[g][b][t] qualifies TapDataValid[g][b][t] with this Tile's valid, in-range WriteTap Monitor[g][t].
 				wire [31:0] command = monitor_word[(monitor_group*T+monitor_tile)*32+:32];
 				assign tap_sample_o[(monitor_group*8+monitor_bank)*T+monitor_tile] = pending_q && monitor_valid[monitor_group*T+monitor_tile] && command[31] && command[2:0] == 1 && command[8] && int'(command[29:15]) < DEPTH && tap_data_valid_i[(monitor_group*8+monitor_bank)*T+monitor_tile];
 			end
@@ -92,6 +97,7 @@ module lpu_sxm_writetap_completion #(
 
 	// The combinational population count adds no extra tap-sampling pipeline stage.
 	localparam integer TAP_COUNT = 32*T, COUNT_BITS = $clog2(TAP_COUNT+1);
+	// Number of actual tap samples in this cycle [0,32*T], not the accumulated job total.
 	wire [COUNT_BITS-1:0] ncommit = COUNT_BITS'($countones(tap_sample_o));
 	// g/t/b repeat the MEM group, physical Tile and local bank axes; they are not input/output matrix rows or columns.
 	integer g, t, b;
@@ -103,7 +109,7 @@ module lpu_sxm_writetap_completion #(
 		command = 0;
 		for(g = 0; g < 4; g = g + 1)begin
 			for(t = 0; t < T; t = t + 1)begin
-				// Command index=(group*T+Tile); target_addr adds 15 address bits, while tap indices also include bank b.
+				// Compare Monitor[g][t].row to TargetRow[g][t]; every bank b must sample exactly when Target[g][t] is asserted.
 				command = monitor_word[(g*T+t)*32+:32];
 				for(b = 0; b < 8; b = b + 1)begin
 					if(pending_q && (tap_sample_o[(g*8+b)*T+t] != target[g*T+t]))begin

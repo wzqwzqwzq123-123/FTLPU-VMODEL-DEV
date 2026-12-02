@@ -10,6 +10,7 @@
 //   FP32 : UQ1.25 (26 bits) x 24-bit significand
 // This deliberately leaves the multiplier architecture to synthesis/DC.
 module lpu_vxm_special_coefficient_multiplier #(
+	// Total multiplier coefficient bits versus fractional-bit counts in the stored and format-reduced coefficients.
 	parameter integer COEFFICIENT_WIDTH = 26,
 	parameter integer STORED_FRACTION_BITS = 25,
 	parameter integer BF16_FRACTION_BITS = 9,
@@ -18,6 +19,7 @@ module lpu_vxm_special_coefficient_multiplier #(
 ) (
 	input logic enable_i,
 	input logic [1:0] data_format_i,
+	// Unsigned UQ1.25 slope/scale and additive offset; offset_i is a numeric coefficient, not a memory displacement.
 	input logic [25:0] coefficient_i,
 	input logic [25:0] offset_i,
 	// FP16 is carried in [15:0]. BF16 and FP32 are carried as FP32 values.
@@ -120,6 +122,7 @@ module lpu_vxm_special_coefficient_multiplier #(
 	integer coefficient_fraction_bits;
 	integer value_fraction_bits;
 	integer value_unbiased_exponent;
+	// Reconstruct product magnitude*2**product_binary_exponent; this signed scale is unrelated to execution cycles.
 	integer product_binary_exponent;
 
 	// Select coefficient/significand precision, form the unsigned product, and reconstruct the scaled floating-point result.

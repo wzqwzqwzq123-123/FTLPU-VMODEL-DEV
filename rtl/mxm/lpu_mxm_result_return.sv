@@ -12,9 +12,11 @@ module lpu_mxm_result_return #(
   localparam integer WORD_BITS=LANES*32
 ) (
   input logic clk_i,rst_ni,run_i,
+  //input from top
   input logic [COLS-1:0] top_valid_i,
   input logic [COLS*WORD_BITS-1:0] top_i,
   input logic [COLS*TAG_BITS-1:0] top_tag_i,
+  //input form left
   output wire [ROWS-1:0] left_valid_o,
   output wire [ROWS*WORD_BITS-1:0] left_o,
   output wire [ROWS*TAG_BITS-1:0] left_tag_o,
@@ -38,6 +40,7 @@ module lpu_mxm_result_return #(
             assign source_data=top_i[c*WORD_BITS+:WORD_BITS];
             assign source_tag=top_tag_i[c*TAG_BITS+:TAG_BITS];
           end else begin : g_above
+            //top row's index is 3, while bottom row's index is 0
             assign source_valid=down_valid_o[P+COLS];
             assign source_data=down_o[(P+COLS)*WORD_BITS+:WORD_BITS];
             assign source_tag=down_tag_o[(P+COLS)*TAG_BITS+:TAG_BITS];

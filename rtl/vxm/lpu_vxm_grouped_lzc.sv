@@ -2,8 +2,10 @@
 // groups are 7/7/7/6 bits from low to high, preserving the 14+13 adder boundary.
 module lpu_vxm_grouped_lzc (
 	input logic enable_i,
+	// Literal active significand length in bits: 11/14/27 for BF16/FP16/FP32, not the 2-bit data-format code.
 	input logic [5:0] active_width_i,
 	input logic [26:0] value_i,
+	// Leading-zero count within that active width, measured in bit positions; masked zero returns shift 0 and zero_o=1.
 	output logic [4:0] shift_o,
 	output logic zero_o
 );

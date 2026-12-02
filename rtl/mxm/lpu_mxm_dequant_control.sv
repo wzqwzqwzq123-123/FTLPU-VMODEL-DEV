@@ -42,8 +42,8 @@ module lpu_mxm_dequant_control #(
   wire dequant_launch_fire=dequant_launch_i && dequant_launch_ready_o;
   wire param_pop=param_launch_fire && param_head_valid;
   wire dequant_pop=dequant_launch_fire && dequant_head_valid;
-  wire param_queue_enqueue=param_load_enqueue_valid_i && !(param_direct && param_load_launch_ready_o);
-  wire dequant_queue_enqueue=dequant_enqueue_valid_i && !(dequant_direct && dequant_launch_ready_o);
+  wire param_queue_enqueue=param_load_enqueue_valid_i && !param_direct;
+  wire dequant_queue_enqueue=dequant_enqueue_valid_i && !dequant_direct;
   lpu_mxm_command_queue #(.WIDTH(PARAM_LOAD_INSTRUCTION_BITS),.DEPTH(QUEUE_DEPTH)) u_param_queue (
     .clk_i,.rst_ni,.enqueue_valid_i(param_queue_enqueue),.enqueue_ready_o(param_queue_ready),
     .enqueue_data_i(param_load_instruction_i),.pop_i(param_pop),.valid_o(param_head_valid),.data_o(param_head));

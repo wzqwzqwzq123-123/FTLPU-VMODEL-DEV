@@ -10,7 +10,9 @@ module lpu_vxm_rsqrt_linear_fixed (
 	input logic [1:0] data_format_i,
 	input logic [15:0] k_uq1_15_i,
 	input logic [15:0] b_uq1_15_i,
+	// Within-segment integer remainder after the five fraction address bits; exponent parity is encoded in the LUT row.
 	input logic [17:0] residual_i,
+	// Initial reciprocal-square-root approximation; the caller later restores scale and optionally refines it.
 	output logic [31:0] y0_o,
 	output logic range_fault_o
 );
@@ -82,6 +84,7 @@ module lpu_vxm_rsqrt_linear_fixed (
 	logic [39:0] halfway;
 	logic [31:0] y0_fp32;
 	integer coefficient_fraction_bits;
+	// Binary scale of the operand fraction, 7/10/23 bits; this is not the residual field's physical width.
 	integer input_fraction_bits;
 	integer coefficient_shift;
 

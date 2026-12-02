@@ -2,6 +2,7 @@ module lpu_vxm_basic_alu (
 	input logic clk_i,
 	input logic rst_ni,
 	input logic valid_i,
+	// Format code 0/1/2 selects FP16/BF16/FP32; narrow raw operands occupy lhs_i/rhs_i[15:0].
 	input logic [1:0] data_format_i,
 	input logic [2:0] opcode_i,
 	input logic [31:0] lhs_i,
@@ -33,6 +34,7 @@ module lpu_vxm_basic_alu (
 	localparam logic [31:0] FP32_CANONICAL_NAN = 32'h7fc00000;
 
 	logic        shared_multiply_valid;
+	// Combinational candidate for the next registered non-Multiply result, not an already completed transaction.
 	logic [31:0] one_cycle_result;
 	logic [31:0] format_lhs_value;
 	logic [31:0] arithmetic_lhs_value;
@@ -46,6 +48,7 @@ module lpu_vxm_basic_alu (
 	logic        compare_lhs_magnitude_ge;
 	logic        compare_ordered_gt;
 	logic        compare_ordered_equal;
+	// Opcode-recognition flag from the Basic decoder; independent of input transaction presence valid_i.
 	logic        opcode_valid;
 	logic        op_bypass;
 	logic        op_add;
@@ -60,7 +63,16 @@ module lpu_vxm_basic_alu (
 	// Operation decode proceeds in parallel with the shared unpack front end in
 	// lpu_vxm_alu.  This block consumes classification metadata; only the raw
 	// value-preserving BYPASS/NEGATE paths use lhs_i directly.
-	lpu_vxm_basic_opcode_decode u_opcode_decode ( .opcode_i, .opcode_valid_o(opcode_valid), .bypass_o(op_bypass), .add_o(op_add), .subtract_o(op_subtract), .multiply_o(op_multiply), .negate_o(op_negate), .max_o(op_max) );
+	lpu_vxm_basic_opcode_decode u_opcode_decode (
+		.opcode_i,
+		.opcode_valid_o(opcode_valid),
+		.bypass_o(op_bypass),
+		.add_o(op_add),
+		.subtract_o(op_subtract),
+		.multiply_o(op_multiply),
+		.negate_o(op_negate),
+		.max_o(op_max)
+	);
 
 	// Prepare DAZ-effective arithmetic operands, multiply special cases, and the ordered MAX result.
 	always_comb begin

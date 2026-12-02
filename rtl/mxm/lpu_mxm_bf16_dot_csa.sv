@@ -100,10 +100,15 @@ module lpu_mxm_bf16_dot_csa #(
     nan_d=0; pos_inf_d=0; neg_inf_d=0;
     for (integer term=0; term<TERMS; term++) begin
       a=activation_i[term*16 +: 16]; b=weight_i[term*16 +: 16];
+      //if a or b is zero
       az=a[14:7]==0; bz=b[14:7]==0; // BF16 input DAZ, signed zero.
+      //if a or b is inf
       ai=(&a[14:7]) && !(|a[6:0]); bi=(&b[14:7]) && !(|b[6:0]);
+      //if a or b is nan
       an=(&a[14:7]) && (|a[6:0]); bn=(&b[14:7]) && (|b[6:0]);
+      //sign of the product
       sign_product=a[15]^b[15];
+      //recover the hidden bit
       ma={1'b1,a[6:0]}; mb={1'b1,b[6:0]};
       if (az || bz || ai || bi || an || bn) begin ma=0; mb=0; end
       product_d[term*16 +: 16]=ma*mb;
@@ -138,6 +143,7 @@ module lpu_mxm_bf16_dot_csa #(
       (|m2_product_q[leaf*16+:16])?$signed(m2_exponent_q[leaf*11+:11]):-11'sd1023;
     else assign exponent_tree[EXP_LEAVES-1+leaf]=-11'sd1023;
   end
+  //leaves' index is higher than inner nodes
   for(genvar node=0;node<EXP_LEAVES-1;node++) begin : g_exp_node
     assign exponent_tree[node]=exponent_tree[2*node+1]>exponent_tree[2*node+2]?
       exponent_tree[2*node+1]:exponent_tree[2*node+2];
@@ -199,11 +205,12 @@ module lpu_mxm_bf16_dot_csa #(
         m2_product_q<=normalized_product_d;
         m2_exponent_q<=normalized_exponent_d; m2_sign_q<=m1_sign_q;
       end
-      // R1: common exponent; R2: align/truncate magnitudes, then apply sign.
+      // R1: common exponent.
       if (valid_q[1]) begin
         r1_common_q<=common_d; r1_product_q<=m2_product_q;
         r1_exponent_q<=m2_exponent_q; r1_sign_q<=m2_sign_q;
       end
+      //R2: align/truncate magnitudes, then apply sign
       if (valid_q[2]) begin
         r2_words_q<=aligned_d; r2_common_q<=r1_common_q; r2_lost_q<=lost_d;
       end

@@ -4,6 +4,7 @@ module lpu_vxm_shared_float_multiplier (
 	input logic enable_i,
 	input logic [1:0] data_format_i,
 	input logic lhs_sign_i,
+	// Format-native biased exponent and fraction without the implicit leading one; FP16 uses their low 5/10 bits.
 	input logic [7:0] lhs_exponent_i,
 	input logic [22:0] lhs_fraction_i,
 	input logic rhs_sign_i,
@@ -36,6 +37,7 @@ module lpu_vxm_shared_float_multiplier (
 	logic signed [ 9:0] stage_exponent_lhs;
 	logic signed [ 9:0] stage_exponent_rhs;
 	logic signed [ 9:0] stage_exponent_bias;
+	// Candidate biased result exponents: E0=lhs_exp+rhs_exp-bias, E1=E0+1 for product normalization.
 	logic signed [ 9:0] stage_exponent_e0;
 	logic signed [ 9:0] stage_exponent_e1;
 
@@ -55,6 +57,7 @@ module lpu_vxm_shared_float_multiplier (
 	// format-native result packing.
 	logic        [23:0] retained_significand;
 	logic        [24:0] rounded_significand;
+	// Boolean product>=2 normalization choice from product bit 47; not a multi-bit shift distance.
 	logic               normalize_shift;
 	logic               guard_bit;
 	logic               round_bit;
@@ -113,7 +116,14 @@ module lpu_vxm_shared_float_multiplier (
 		stage_exponent_e1 = stage_exponent_e0 + 10'sd1;
 	end
 
-	lpu_vxm_significand_multiplier u_significand_multiplier ( .enable_i(stage_finite_multiply), .data_format_i, .lhs_significand_i(stage_lhs_significand), .rhs_significand_i(stage_rhs_significand), .product_o(stage_significand_product), .active_blocks_o );
+	lpu_vxm_significand_multiplier u_significand_multiplier (
+		.enable_i(stage_finite_multiply),
+		.data_format_i,
+		.lhs_significand_i(stage_lhs_significand),
+		.rhs_significand_i(stage_rhs_significand),
+		.product_o(stage_significand_product),
+		.active_blocks_o
+	);
 
 	// Capture the unsigned product and matching classification/exponent metadata only for an enabled multiplication.
 	always_ff @(posedge clk_i or negedge rst_ni) begin

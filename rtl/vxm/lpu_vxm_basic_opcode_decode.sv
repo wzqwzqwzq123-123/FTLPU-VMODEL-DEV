@@ -1,6 +1,7 @@
 // Parallel one-hot decode for the six Basic VXM operations.
 module lpu_vxm_basic_opcode_decode (
 	input logic [2:0] opcode_i,
+	// The numeric opcode names a supported Basic operation; this flag is legality, not valid/ready transfer state.
 	output logic opcode_valid_o,
 	output logic bypass_o,
 	output logic add_o,

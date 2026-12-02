@@ -4,6 +4,7 @@
 module lpu_vxm_segmented_addsub (
 	input logic enable_i,
 	input logic subtract_i,
+	// Enable the upper 13 arithmetic bits for FP32; this is not another transaction-valid or pipeline-enable stage.
 	input logic high_enable_i,
 	input logic [26:0] active_mask_i,
 	input logic [26:0] lhs_i,
@@ -13,6 +14,7 @@ module lpu_vxm_segmented_addsub (
 	logic [26:0] lhs_gated;
 	logic [26:0] rhs_gated;
 	logic [26:0] rhs_addend;
+	// Fourteen low sum bits plus their carry; high_sum contains thirteen upper sum bits plus the final carry.
 	logic [14:0] low_sum;
 	logic [13:0] high_sum;
 

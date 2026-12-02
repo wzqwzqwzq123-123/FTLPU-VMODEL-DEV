@@ -3,6 +3,7 @@ module lpu_schedule_clock (
 	input logic rst_ni,
 	input logic run_i,
 
+	// Architectural Schedule Cycle, physical cycle count and schedule wrap indication.
 	output logic [31:0] schedule_cycle_o,
 	output logic [63:0] cycle_o,
 	output logic schedule_wrap_o

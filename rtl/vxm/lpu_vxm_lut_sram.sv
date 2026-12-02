@@ -4,6 +4,7 @@
 // is 13 for each packed half of the EXP UQ1.25 base and 16 for the RECIP or
 // RSQRT UQ1.15 coefficients.
 module lpu_vxm_lut_sram #(
+	// Number of coefficient rows; COEFFICIENT_WIDTH is bits per half-row and ADDRESS_WIDTH is bits per row index.
 	parameter integer ENTRY_COUNT = 64,
 	parameter integer COEFFICIENT_WIDTH = 16,
 	parameter integer ADDRESS_WIDTH = ENTRY_COUNT <= 1 ? 1 : $clog2(ENTRY_COUNT)
@@ -11,6 +12,7 @@ module lpu_vxm_lut_sram #(
 	input logic clk_i,
 	input logic rst_ni,
 	input logic config_valid_i,
+	// FP16-encoded interpolation origin and segment width; neither value is a memory address or a row count.
 	input logic [15:0] config_input_min_i,
 	input logic [15:0] config_segment_width_i,
 	input logic write_valid_i,
@@ -22,6 +24,7 @@ module lpu_vxm_lut_sram #(
 	output logic read_valid_o,
 	output logic [COEFFICIENT_WIDTH-1:0] read_k_o,
 	output logic [COEFFICIENT_WIDTH-1:0] read_b_o,
+	// A legal segment configuration was retained; coefficient-memory initialization is tracked by no bitmap here.
 	output logic configured_o,
 	output logic [15:0] input_min_o,
 	output logic [15:0] segment_width_o,

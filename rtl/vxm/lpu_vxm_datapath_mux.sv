@@ -5,7 +5,9 @@ module lpu_vxm_datapath_mux #(
 ) (
 	input logic instruction_valid_i,
 	input logic [lpu_pkg::VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] instruction_i,
+	// Chain-length code 0/1/2 denotes 2/4/8 physical ALUs, not a literal ALU count.
 	input logic [1:0] chain_length_i,
+	// compute_dtype_i selects arithmetic format; lhs/rhs_dtype_i describe the raw Stream operands before conversion.
 	input logic [1:0] compute_dtype_i,
 	input logic [1:0] lhs_dtype_i,
 	input logic [1:0] rhs_dtype_i,
@@ -19,6 +21,7 @@ module lpu_vxm_datapath_mux #(
 
 	input logic previous_valid_i,
 	input logic [CONTAINER_WIDTH-1:0] previous_value_i,
+	// Original/Auxiliary retain the chain's selected head LHS/RHS, while previous_value_i is its latest ALU result.
 	input logic [CONTAINER_WIDTH-1:0] previous_original_i,
 	input logic [CONTAINER_WIDTH-1:0] previous_auxiliary_i,
 	input logic feedback_valid_i,
@@ -28,6 +31,7 @@ module lpu_vxm_datapath_mux #(
 	input logic immediate_valid_i,
 	input logic [CONTAINER_WIDTH-1:0] immediate_data_i,
 	input logic accumulator_valid_i,
+	// Accumulator contents for this physical Stage/Lane; not a global vector reduction or an address.
 	input logic [CONTAINER_WIDTH-1:0] accumulator_data_i,
 
 	output logic operands_valid_o,
@@ -56,15 +60,49 @@ module lpu_vxm_datapath_mux #(
 	logic rhs_valid;
 	logic source_token_valid;
 
-	lpu_vxm_local_decoder #( .LOCAL_QUEUE(LOCAL_QUEUE), .PHYSICAL_STAGE(PHYSICAL_STAGE) ) u_decoder ( .instruction_i, .chain_length_i, .opcode_o, .lhs_source_o(lhs_source), .rhs_source_o(rhs_source), .chain_head_o, .chain_tail_o, .illegal_instruction_o(decoder_illegal) );
+	lpu_vxm_local_decoder #(
+		.LOCAL_QUEUE(LOCAL_QUEUE),
+		.PHYSICAL_STAGE(PHYSICAL_STAGE)
+	) u_decoder (
+		.instruction_i,
+		.chain_length_i,
+		.opcode_o,
+		.lhs_source_o(lhs_source),
+		.rhs_source_o(rhs_source),
+		.chain_head_o,
+		.chain_tail_o,
+		.illegal_instruction_o(decoder_illegal)
+	);
 
 	// Conversion is confined to chain heads. Native FP16/BF16/FP32 payloads
 	// pass unchanged; the selected numeric ALU applies DAZ/NaN policy.
 	// FP16/BF16-to-FP32 widening, and FP16/FP32-to-BF16 conversion are
 	// implemented.
-	lpu_vxm_input_converter #( .CONTAINER_WIDTH(CONTAINER_WIDTH) ) u_lhs_converter ( .valid_i(head_lhs_valid_i && chain_head_o && (lhs_source == VXM_SOURCE_STREAM)), .source_dtype_i(lhs_dtype_i), .compute_dtype_i, .raw_data_i(head_lhs_data_i), .valid_o(lhs_stream_valid), .converted_data_o(lhs_stream_data), .conversion_active_o(), .unsupported_conversion_o(lhs_conversion_fault) );
+	lpu_vxm_input_converter #(
+		.CONTAINER_WIDTH(CONTAINER_WIDTH)
+	) u_lhs_converter (
+		.valid_i(head_lhs_valid_i && chain_head_o && (lhs_source == VXM_SOURCE_STREAM)),
+		.source_dtype_i(lhs_dtype_i),
+		.compute_dtype_i,
+		.raw_data_i(head_lhs_data_i),
+		.valid_o(lhs_stream_valid),
+		.converted_data_o(lhs_stream_data),
+		.conversion_active_o(),
+		.unsupported_conversion_o(lhs_conversion_fault)
+	);
 
-	lpu_vxm_input_converter #( .CONTAINER_WIDTH(CONTAINER_WIDTH) ) u_rhs_converter ( .valid_i(head_rhs_valid_i && chain_head_o && (rhs_source == VXM_SOURCE_STREAM)), .source_dtype_i(rhs_dtype_i), .compute_dtype_i, .raw_data_i(head_rhs_data_i), .valid_o(rhs_stream_valid), .converted_data_o(rhs_stream_data), .conversion_active_o(), .unsupported_conversion_o(rhs_conversion_fault) );
+	lpu_vxm_input_converter #(
+		.CONTAINER_WIDTH(CONTAINER_WIDTH)
+	) u_rhs_converter (
+		.valid_i(head_rhs_valid_i && chain_head_o && (rhs_source == VXM_SOURCE_STREAM)),
+		.source_dtype_i(rhs_dtype_i),
+		.compute_dtype_i,
+		.raw_data_i(head_rhs_data_i),
+		.valid_o(rhs_stream_valid),
+		.converted_data_o(rhs_stream_data),
+		.conversion_active_o(),
+		.unsupported_conversion_o(rhs_conversion_fault)
+	);
 
 	// Select converted Stream or resident token operands and propagate their Original/Auxiliary metadata.
 	always_comb begin

@@ -1,6 +1,7 @@
 `timescale 1ns/1ps
 // Schedule native WriteTap commands from Triangle blocks; SRF retains the payload storage.
 module lpu_sxm_triangle_mem_adapter #(
+	// T is the physical Tile count; H is the SRF transport delay in cycles; DEPTH is SRAM rows per target bank.
 	parameter integer T = 4,
 	parameter integer H = 2,
 	parameter integer DEPTH = 4096,
@@ -11,17 +12,21 @@ module lpu_sxm_triangle_mem_adapter #(
 
 	// Admission requires an idle writer, available resources and a legal address/map profile.
 	input wire job_valid_i,
+	// Element-format selector: 0 carries BF16's low 16 bits, 1 carries all 32 FP32 bits.
 	input wire fp32_i,
 	input wire resources_ready_i,
-	input wire [15:0] matrices_i,
-	input wire [14:0] base_i,
-	input wire [T*TW-1:0] tile_map_i,
+	// Total full input matrices in this job, each spanning T x T blocks; not a matrix id or block count.
+	input wire [15:0] matrices_i,//how many matrics needed to be processed this turn
+	// First destination MEM SRAM row; matrix/block progression adds row offsets, not byte offsets.
+	input wire [14:0] base_i,//start address of the sram
+	input wire [T*TW-1:0] tile_map_i,//logical tile -> physical tile
 	output wire job_ready_o,
 
 	// Triangle blocks must arrive at the fixed age and carry the expected matrix/column tags.
 	input wire [T-1:0] block_valid_i,
 	input wire [T-1:0] block_fp32_i,
 	input wire [T*2048-1:0] block_data_i,
+	// Each physical Tile carries a zero-based full-matrix id; block_column_i is the original input block-column id.
 	input wire [T*16-1:0] block_matrix_i,
 	input wire [T*TW-1:0] block_column_i,
 	output reg [T-1:0] block_ready_o,
@@ -31,6 +36,7 @@ module lpu_sxm_triangle_mem_adapter #(
 	output reg [T*2048-1:0] stream_data_o,
 	output reg [31:0] mem_issue_valid_o,
 	output reg [1023:0] mem_issue_o,
+	// Per {MEM group,physical Tile}, assert the expected SRF sampling cycle and its destination SRAM row.
 	output reg [4*T-1:0] target_tap_o,
 	output reg [4*T*15-1:0] target_address_o,
 	output wire busy_o,
@@ -38,12 +44,15 @@ module lpu_sxm_triangle_mem_adapter #(
 );
 	// Immutable job configuration and cycles elapsed since the accepted start edge.
 	reg active_q, bad_q, fp32_q;
+	// Retained total matrix count sampled at job acceptance; it never counts down as blocks arrive.
 	reg [15:0] matrices_q;
 	reg [14:0] base_q;
+	// Elapsed clock cycles since this writer accepted the job, starting from zero at that edge.
 	reg [31:0] age_q;
 	// inverse_q[d] gives the INPUT block row / logical OUTPUT block column mapped to physical destination Tile d (0..T-1).
-	reg [T*TW-1:0] inverse_q;
-	reg [T*TW-1:0] inverse_now;
+	reg [T*TW-1:0] inverse_q;//registered inverse_now
+	reg [T*TW-1:0] inverse_now;//physical tile -> logical tile
+	// True only for an in-range one-to-one logical-to-physical Tile permutation; it does not imply job acceptance.
 	reg legal_map;
 	// ma/mb are INPUT block-row / logical OUTPUT block-column positions (0..T-1), not element row/column indices.
 	integer ma, mb;
@@ -57,7 +66,8 @@ module lpu_sxm_triangle_mem_adapter #(
 				legal_map = 0;
 			end
 			else begin
-				// tile_map_i packs [logical Tile][TW-bit destination]; inverse_now packs [physical Tile][TW-bit logical position].
+				// TileMap=tile_map_i and Inverse=inverse_now are comment-only views: Inverse[TileMap[a]]=a.
+				// a is an input block row / logical output block column; TileMap[a] is its physical output Tile.
 				inverse_now[int'(tile_map_i[ma*TW+:TW])*TW+:TW] = TW'(ma);
 			end
 			for(mb = 0; mb < ma; mb = mb + 1)begin
@@ -109,7 +119,8 @@ module lpu_sxm_triangle_mem_adapter #(
 	end
 
 	// d selects an OUTPUT Tile, st its outgoing byte Stream (0..31), and l the Lane within that Stream (0..7).
-	// block_data_i packs [Tile][OUTPUT block row 0..7][OUTPUT Lane/column 0..7][32-bit element].
+	// Comment-only views: Block[d][q][l]=block_data_i's 32-bit element; Stream[d][st][l]=stream_data_o's byte.
+	// d=physical output Tile, q=output block row [0,7], l=output Lane/column [0,7]; all coordinates are zero-based.
 	// Pack each block into fixed byte destinations; FP32 uses 32 Streams and BF16 uses 16.
 	always @* begin
 		integer d, st, l;
@@ -120,12 +131,14 @@ module lpu_sxm_triangle_mem_adapter #(
 				stream_valid_o[d*32+st] = block_valid_i[d] && block_ready_o[d] && (fp32_q || st < 16);
 				for(l = 0; l < 8; l = l + 1)begin
 					if(fp32_q)begin
-						// st/4 selects the output block row, st%4 its element byte; input bit base=d*2048+((row*8+l)*32)+byte*8.
-						// Stream output base=(d*32+st)*64+l*8: 32 Streams/Tile, 64=8 Lanes*8 bits/Stream; +:8 selects one byte.
+						// FP32: q=st/4, b=st%4; Stream[d][4*q+b][l] = Block[d][q][l][8*b +: 8].
+						// Integer / and % select output block row q and element byte b [0,3]; valid requires block acceptance.
+						//Stream[Tile][Stream][Lane] = Block[Tile][Row][Lane][Byte]
 						stream_data_o[(d*32+st)*64+l*8+:8] = block_data_i[d*2048+((st/4)*8+l)*32+(st%4)*8+:8];
 					end
 					else if(st < 16)begin
-						// BF16 uses row=st/2 and byte=st%2; the upper half of each 32-bit element container is not transmitted.
+						// BF16: q=st/2, b=st%2; Stream[d][2*q+b][l] = Block[d][q][l][8*b +: 8].
+						// q=[0,7], b=[0,1] use integer / and %; element bits [31:16] are not transmitted.
 						stream_data_o[(d*32+st)*64+l*8+:8] = block_data_i[d*2048+((st/2)*8+l)*32+(st%2)*8+:8];
 					end
 				end
@@ -157,8 +170,8 @@ module lpu_sxm_triangle_mem_adapter #(
 						n = k - int'(inverse_q[d*TW+:TW]);
 						if(n >= 0 && n < int'(matrices_q)*T)begin
 							for(b = 0; b < 8; b = b + 1)begin
-								// Flat command slot=g*8+b selects one of 32 commands; slot*32 is a BIT offset, not an SRAM address.
-								// Command Stream id is g*8+b; SRAM row address is base_q+n, packed starting at command bit 15.
+								// At the scheduled launch: Command[g][b].stream=8*g+b, Command[g][b].row=base_q+n.
+								// Command is mem_issue_o viewed by {MEM group,local bank}; row is a destination SRAM row, not a bit offset.
 								mem_issue_valid_o[g*8+b] = 1;
 								mem_issue_o[(g*8+b)*32+:32] = 32'h80000101 | (32'(g*8+b) << 3) | ((32'(base_q)+32'(n)) << 15);
 							end
@@ -188,7 +201,8 @@ module lpu_sxm_triangle_mem_adapter #(
 						k = delta/8;
 						n = k - int'(inverse_q[d*TW+:TW]);
 						if(n >= 0 && n < int'(matrices_q)*T)begin
-							// target_tap_o packs [group][Tile]; target_address_o adds a 15-bit SRAM row address per entry.
+							// At the expected tap cycle: target_tap_o[g][d]=1; target_address_o[g][d]=base_q+n.
+							// These are comment-only {MEM group,physical Tile} views; the address element is one 15-bit SRAM row.
 							target_tap_o[g*T+d] = 1;
 							target_address_o[(g*T+d)*15+:15] = base_q + 15'(n);
 						end

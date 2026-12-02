@@ -1,4 +1,5 @@
 module lpu_vxm_tile_execution #(
+	// Number of physical ALU positions, not pipeline latency; each position has LANES parallel vector elements.
 	parameter integer STAGES = lpu_pkg::VXM_ALU_COUNT,
 	parameter integer LANES = lpu_pkg::LANES_PER_TILE,
 	parameter integer CONTAINER_WIDTH = 32,
@@ -14,12 +15,14 @@ module lpu_vxm_tile_execution #(
 
 	input logic local_config_load_i,
 	output logic local_config_ready_o,
+	// Enable bitmap for the eight logical Local instructions, mirrored into physical positions q and q+8.
 	input logic [lpu_pkg::VXM_LOCAL_QUEUE_COUNT-1:0] local_config_active_i,
 	input logic [lpu_pkg::VXM_LOCAL_QUEUE_COUNT* lpu_pkg::VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] local_config_instruction_i,
 	// Execute is repeated while the resident local configuration stays fixed.
 	// The final bit is opaque metadata until it returns as config_done.
 	input logic execute_valid_i,
 	output logic execute_ready_o,
+	// Per-Execute flags {output_enable,accumulator_enable,first_iteration,last_iteration}; not a numeric repeat count.
 	input logic [lpu_pkg::VXM_REPEAT_CONTROL_WIDTH-1:0] repeat_control_i,
 	output logic config_done_o,
 	input logic global_config_valid_i,
@@ -49,6 +52,7 @@ module lpu_vxm_tile_execution #(
 	input logic [LUT_BANK_COUNT*16-1:0] lut_shared_segment_width_i,
 	output logic [LUT_BANK_COUNT*LANES-1:0] lut_lane_request_valid_o,
 	output logic [LUT_BANK_COUNT*LANES*LUT_ADDRESS_WIDTH-1:0] lut_lane_request_address_o,
+	// Physical requesting ALU id per {function,Lane} port, returned as response metadata; not an extra address axis.
 	output logic [LUT_BANK_COUNT*LANES*LUT_STAGE_WIDTH-1:0] lut_lane_request_stage_o,
 	input logic [LUT_BANK_COUNT*LANES-1:0] lut_lane_response_valid_i,
 	input logic [LUT_BANK_COUNT*LANES*LUT_STAGE_WIDTH-1:0] lut_lane_response_stage_i,
@@ -80,14 +84,16 @@ module lpu_vxm_tile_execution #(
 
 	// A block is two adjacent physical ALUs; its four input byte streams carry independent LHS/RHS pairs.
 	localparam integer STREAM_BLOCKS = STAGES / 2;
-	// Packed element index=physical_stage*LANES+lane; bit_base=index*CONTAINER_WIDTH, measured in bits.
-	// Stream buses instead use bit_base=(stream*LANES+lane)*8; one stream carries LANES bytes per beat.
+	// Comment-only views below use physical ALU s and Lane l; LaneResult[s][l].value names lane_result_value's element.
+	// Stream[st][l]=stream_data_i's byte; Lhs[b][l]/Rhs[b][l] view lhs_input_data_q/rhs_input_data_q by two-ALU block b.
 
 	vxm_global_config_t active_config;
 	vxm_global_config_t incoming_config;
+	// Resident Global/Local configuration has been captured; it stays loaded across multiple Execute tokens.
 	logic config_loaded_q;
 	logic [VXM_GLOBAL_CONFIG_WIDTH-1:0] global_config_q;
 	logic [STAGES-1:0] active_stage_q;
+	// Per physical ALU, an accepted Execute is waiting to enter its Lane datapaths; not a configuration FIFO level.
 	logic [STAGES-1:0] pending_valid_q;
 	logic [STAGES*VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] pending_instruction_q;
 	logic [STAGES*VXM_REPEAT_CONTROL_WIDTH-1:0] pending_repeat_q;
@@ -107,6 +113,7 @@ module lpu_vxm_tile_execution #(
 	logic [STAGES*LANES*CONTAINER_WIDTH-1:0] feedback_value_q;
 	logic [STAGES*LANES*CONTAINER_WIDTH-1:0] feedback_original_q;
 	logic [STAGES*LANES*CONTAINER_WIDTH-1:0] feedback_auxiliary_q;
+	// A completed vector result remains in this two-ALU block's output buffer until every required byte beat transfers.
 	logic [STREAM_BLOCKS-1:0] output_pending_q;
 	// Per output block, phase 0 emits bits [15:0]; phase 1 emits [31:16] only for FP32.
 	logic [STREAM_BLOCKS-1:0] output_phase_q;
@@ -115,6 +122,7 @@ module lpu_vxm_tile_execution #(
 	// Per input block/operand, phase 1 means a low half is held and the next accepted beat supplies bits [31:16].
 	logic [STREAM_BLOCKS-1:0] lhs_input_phase_q;
 	logic [STREAM_BLOCKS-1:0] rhs_input_phase_q;
+	// "ready" here means one complete input operand is resident; these flags are storage state, not upstream ready ports.
 	logic [STREAM_BLOCKS-1:0] lhs_input_ready_q;
 	logic [STREAM_BLOCKS-1:0] rhs_input_ready_q;
 	logic [STREAM_BLOCKS*LANES*CONTAINER_WIDTH-1:0] lhs_input_data_q;
@@ -163,6 +171,7 @@ module lpu_vxm_tile_execution #(
 	logic [STAGES-1:0] stage_chain_tail;
 	// A pending physical Stage advances only when every Lane accepts its request in the same cycle.
 	logic [STAGES-1:0] stage_accept;
+	// Same-cycle Lane-result reductions: any flags partial arrival, all permits vector-state advancement.
 	logic [STAGES-1:0] stage_result_any;
 	logic [STAGES-1:0] stage_result_all;
 	// Lane zero carries the unique end marker; config_done requires all Lanes at the selected tail to complete.
@@ -196,9 +205,14 @@ module lpu_vxm_tile_execution #(
 		endcase
 	endfunction
 
-	function automatic logic accumulator_write_for(input integer physical_stage, input logic [VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] instruction, input logic [VXM_REPEAT_CONTROL_WIDTH-1:0] repeat_word);
+	function automatic logic accumulator_write_for(input integer physical_stage, 
+		input logic [VXM_LOCAL_MAX_INSTRUCTION_WIDTH-1:0] instruction, 
+		input logic [VXM_REPEAT_CONTROL_WIDTH-1:0] repeat_word);
 		begin
-			accumulator_write_for = repeat_word[VXM_REPEAT_ACCUMULATOR_BIT] && (((physical_stage % 4) == 1) || ((physical_stage % 4) == 3)) && ((instruction[2:0] == VXM_LOCAL_ADD) || (instruction[2:0] == VXM_LOCAL_MAX)) && (instruction[4:3] == 2'b11);
+			accumulator_write_for = repeat_word[VXM_REPEAT_ACCUMULATOR_BIT] && 
+				(((physical_stage % 4) == 1) || ((physical_stage % 4) == 3)) && 
+				((instruction[2:0] == VXM_LOCAL_ADD) || (instruction[2:0] == VXM_LOCAL_MAX)) && 
+				(instruction[4:3] == 2'b11);
 		end
 	endfunction
 
@@ -244,12 +258,14 @@ module lpu_vxm_tile_execution #(
 		config_done_o = 1'b0;
 		output_valid_o = '0;
 		output_data_o = '0;
-		// output_block is a physical two-ALU block [0,STAGES/2-1]; its output byte streams are 2*block and 2*block+1.
+		// Out=output_data_o as bytes [Stream][Lane]; OutputBuffer=output_value_q as 32-bit elements [two-ALU block][Lane].
+		// While a block is pending: Out[2*b+j][l]=OutputBuffer[b][l][16*p+8*j +: 8], j=[0,1].
+		// p=output_phase_q[b] for FP32 and 0 for FP16/BF16; p advances only after both output Streams accept the beat.
 		for (integer output_block = 0; output_block < STREAM_BLOCKS; output_block++)begin
 			if(output_pending_q[output_block])begin
 				output_valid_o[output_block*2] = 1'b1;
 				output_valid_o[output_block*2+1] = 1'b1;
-				// output_lane is the output element/Lane [0,LANES-1]; stream byte bit_base=(stream*LANES+output_lane)*8.
+				// output_lane=l selects the same vector element on both bytes j; output_block=b is the physical two-ALU block.
 				for (integer output_lane = 0; output_lane < LANES; output_lane++)begin
 					if(output_fp32_q[output_block] && output_phase_q[output_block])begin
 						output_data_o[((output_block*2)*LANES+output_lane)*8+:8] = output_value_q[(output_block*LANES+output_lane)*CONTAINER_WIDTH+16+:8];
@@ -276,7 +292,7 @@ module lpu_vxm_tile_execution #(
 		feedback_to_stage_auxiliary = '0;
 		accumulator_to_stage_valid = accumulator_valid_q;
 		accumulator_to_stage_data = accumulator_data_q;
-		// stage is a physical ALU position [0,STAGES-1]; its Lane-vector base is stage*LANES.
+		// stage=s is a physical ALU position [0,STAGES-1]; each LaneResult[s][l] retains the same Lane coordinate l.
 		for (integer stage = 0; stage < STAGES; stage++)begin
 			stage_chain_head[stage] = chain_head_for(stage, active_config.chain_length);
 			stage_chain_tail[stage] = chain_tail_for(stage, active_config.chain_length);
@@ -297,7 +313,8 @@ module lpu_vxm_tile_execution #(
 			// first stored accumulator value.
 			if(pending_valid_q[stage] && accumulator_write_for( stage, pending_instruction_q[stage*VXM_LOCAL_MAX_INSTRUCTION_WIDTH+:VXM_LOCAL_MAX_INSTRUCTION_WIDTH], pending_repeat_q[stage*VXM_REPEAT_CONTROL_WIDTH+:VXM_REPEAT_CONTROL_WIDTH] ) && pending_repeat_q[stage*VXM_REPEAT_CONTROL_WIDTH+VXM_REPEAT_FIRST_ITERATION_BIT])begin
 				accumulator_to_stage_valid[stage*LANES+:LANES] = '1;
-				// reset_lane is a Lane within this physical Stage; element bit_base=(stage*LANES+reset_lane)*CONTAINER_WIDTH.
+				// At the first accumulating request: AccumulatorInput[s][l]=neutral(opcode), -Inf for MAX and +0 for ADD.
+				// AccumulatorInput views accumulator_to_stage_data; reset_lane=l is a Lane of physical Stage s=stage.
 				for (integer reset_lane = 0; reset_lane < LANES; reset_lane++)begin
 					accumulator_to_stage_data[ (stage*LANES+reset_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] = pending_instruction_q[ stage*VXM_LOCAL_MAX_INSTRUCTION_WIDTH +: 3] == VXM_LOCAL_MAX ? (active_config.compute_dtype == VXM_FORMAT_FP32 ? 32'hff800000 : (active_config.compute_dtype == VXM_FORMAT_BF16 ? 32'h0000ff80 : 32'h0000fc00)) : 32'h00000000;
 				end
@@ -314,7 +331,8 @@ module lpu_vxm_tile_execution #(
 			end
 			if((feedback_source_stage >= 0) && (feedback_source_stage < STAGES))begin
 				feedback_to_stage_valid[stage*LANES+:LANES] = feedback_valid_q[feedback_source_stage*LANES+:LANES];
-				// feedback_lane preserves the Lane while routing this chain's tail slot back to its head Stage.
+				// For a chain head h: HeadFeedback[h][l]=TailFeedback[h+chain_length-1][l], including Original/Auxiliary data.
+				// HeadFeedback views feedback_to_stage_*; TailFeedback views feedback_*_q; chain_length is the decoded 2/4/8 ALU count.
 				for (integer feedback_lane = 0; feedback_lane < LANES; feedback_lane++)begin
 					feedback_to_stage_value[ (stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] = feedback_value_q[ (feedback_source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
 					feedback_to_stage_original[ (stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] = feedback_original_q[ (feedback_source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
@@ -333,7 +351,8 @@ module lpu_vxm_tile_execution #(
 		stream_consumed_o = '0;
 		lhs_input_capture = '0;
 		rhs_input_capture = '0;
-		// block is a physical two-ALU block; head_stage=2*block, LHS streams=4*block+[0,1], RHS streams=4*block+[2,3].
+		// For physical block b: Lhs uses Stream[4*b+j][l], Rhs uses Stream[4*b+2+j][l], byte j=[0,1].
+		// block=b has head_stage=2*b; each operand captures only when both of its byte Streams are present and its buffer is free.
 		for (integer block = 0; block < STREAM_BLOCKS; block++)begin
 			integer head_stage;
 			logic   head_pending;
@@ -376,14 +395,16 @@ module lpu_vxm_tile_execution #(
 		lut_response_log = '0;
 		lut_lane_protocol_fault = 1'b0;
 
-		// function_id selects EXP/RECIP/RSQRT/optional Log; function*LANES+lane identifies one private read port.
+		// AluReq[s][l] views lut_request_* by physical Stage/Lane; LutReq[f][l] views lut_lane_request_* by function/Lane.
+		// For a valid AluReq[s][l] selecting f: LutReq[f][l].address=AluReq[s][l].address; LutReq[f][l].stage=s.
+		// Each {f,l} permits one requesting Stage; a second requester faults rather than creating another read port.
 		for (integer function_id = 0; function_id < LUT_BANK_COUNT; function_id++)begin
 			// lane_id is the vector Lane [0,LANES-1]; different Lanes own distinct LUT SRAMs.
 			for (integer lane_id = 0; lane_id < LANES; lane_id++)begin
 				integer lane_function_index;
-				// Function-major SRAM coordinate; address/tag/k/b buses multiply this index by their respective bit widths.
+				// lane_function_index only accesses the packed form of LutReq[function_id][lane_id].
 				lane_function_index = function_id * LANES + lane_id;
-				// stage_id scans physical ALU requesters; client_index=stage_id*LANES+lane_id identifies one requesting element.
+				// stage_id=s scans AluReq[s][lane_id] for this function, preserving the Lane axis.
 				for (integer stage_id = 0; stage_id < STAGES; stage_id++)begin
 					integer client_index;
 					client_index = stage_id * LANES + lane_id;
@@ -399,6 +420,8 @@ module lpu_vxm_tile_execution #(
 					end
 				end
 
+				// AluRsp[tag][l]=LutRsp[f][l], with tag=LutRsp[f][l].stage; invalid tags or duplicate responses fault.
+				// AluRsp views lut_response_* and LutRsp views selected_lut_response_*; the k/b/Log payload follows the same mapping.
 				if(selected_lut_response_valid[lane_function_index])begin
 					integer response_stage;
 					integer response_client;
@@ -497,7 +520,8 @@ module lpu_vxm_tile_execution #(
 			wire feedback_group_valid = &feedback_to_stage_valid[stage*LANES+:LANES];
 			wire accumulator_group_valid = &accumulator_to_stage_valid[stage*LANES+:LANES];
 
-			// lane elaborates one vector element within that ALU; element bit_base=(stage*LANES+lane)*CONTAINER_WIDTH.
+			// FixedLhs[s][l]=Lhs[s/2][l] and FixedRhs[s][l]=Rhs[s/2][l]; integer s/2 selects this ALU pair's input buffers.
+			// FixedLhs/FixedRhs name the generated fixed_lhs_data/fixed_rhs_data wires; lane=l is a parallel vector element.
 			for (lane = 0; lane < LANES; lane = lane + 1)begin : g_lane
 				wire [CONTAINER_WIDTH-1:0] fixed_lhs_data = lhs_input_data_q[(BLOCK*LANES+lane)*CONTAINER_WIDTH+:CONTAINER_WIDTH];
 				wire [CONTAINER_WIDTH-1:0] fixed_rhs_data = rhs_input_data_q[(BLOCK*LANES+lane)*CONTAINER_WIDTH+:CONTAINER_WIDTH];
@@ -628,7 +652,8 @@ module lpu_vxm_tile_execution #(
 				end
 
 				if(lhs_input_capture[input_block])begin
-					// input_lane is an input vector element; concatenate LHS streams [4*block+1,4*block] for its 16-bit beat.
+					// On LHS capture: Lhs[b][l][16*p +: 16] <- {Stream[4*b+1][l],Stream[4*b][l]}.
+					// b=input_block, l=input_lane, p=LHS phase for FP32; FP16/BF16 use p=0 and clear Lhs[b][l][31:16].
 					for (integer input_lane = 0; input_lane < LANES; input_lane++)begin
 						if((active_config.lhs_read_bits == VXM_READ_BITS_32) && lhs_input_phase_q[input_block])begin
 							lhs_input_data_q[(input_block*LANES+input_lane)*CONTAINER_WIDTH+16+:16] <= { stream_data_i[((input_block*4+1)*LANES+input_lane)*8+:8], stream_data_i[((input_block*4)*LANES+input_lane)*8+:8] };
@@ -656,7 +681,8 @@ module lpu_vxm_tile_execution #(
 				end
 
 				if(rhs_input_capture[input_block])begin
-					// input_lane is an input vector element; concatenate RHS streams [4*block+3,4*block+2] for its 16-bit beat.
+					// On RHS capture: Rhs[b][l][16*p +: 16] <- {Stream[4*b+3][l],Stream[4*b+2][l]}.
+					// p is the independent RHS phase for FP32; FP16/BF16 use p=0 and clear Rhs[b][l][31:16].
 					for (integer input_lane = 0; input_lane < LANES; input_lane++)begin
 						if((active_config.rhs_read_bits == VXM_READ_BITS_32) && rhs_input_phase_q[input_block])begin
 							rhs_input_data_q[(input_block*LANES+input_lane)*CONTAINER_WIDTH+16+:16] <= { stream_data_i[((input_block*4+3)*LANES+input_lane)*8+:8], stream_data_i[((input_block*4+2)*LANES+input_lane)*8+:8] };
@@ -741,7 +767,8 @@ module lpu_vxm_tile_execution #(
 					end
 					input_token_valid_q[(source_stage+1)*LANES+:LANES] <= '1;
 					input_token_end_marker_q[source_stage+1] <= lane_result_end_marker[source_stage*LANES];
-					// result_lane is the preserved Lane coordinate; move one CONTAINER_WIDTH-bit element to the next Stage.
+					// On a non-tail result: Token[s+1][l] <- LaneResult[s][l], preserving the {value,original,auxiliary} tuple.
+					// Token views input_token_*_q; LaneResult views lane_result_*; s=source_stage and l=result_lane.
 					for (integer result_lane = 0; result_lane < LANES; result_lane++)begin
 						input_token_value_q[ ((source_stage+1)*LANES+result_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_value[ (source_stage*LANES+result_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
 						input_token_original_q[ ((source_stage+1)*LANES+result_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_original[ (source_stage*LANES+result_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
@@ -751,7 +778,8 @@ module lpu_vxm_tile_execution #(
 
 				if(stage_result_all[source_stage] && inflight_accumulator_write_q[source_stage])begin
 					accumulator_valid_q[source_stage*LANES+:LANES] <= '1;
-					// accumulator_lane is the completing Stage's Lane; retain the corresponding result as that Stage's accumulator.
+					// On an accumulating result: Accumulator[s][l] <- LaneResult[s][l].value; s=source_stage, l=accumulator_lane.
+					// Accumulator views accumulator_data_q; this write keeps the physical ALU and Lane coordinates unchanged.
 					for (integer accumulator_lane = 0; accumulator_lane < LANES; accumulator_lane++)begin
 						accumulator_data_q[ (source_stage*LANES+accumulator_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_value[ (source_stage*LANES+accumulator_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
 					end
@@ -765,7 +793,8 @@ module lpu_vxm_tile_execution #(
 						output_pending_q[source_stage/2] <= 1'b1;
 						output_phase_q[source_stage/2] <= 1'b0;
 						output_fp32_q[source_stage/2] <= active_config.compute_dtype == VXM_FORMAT_FP32;
-						// output_lane is the completing tail's Lane; destination output buffer index=(source_stage/2)*LANES+output_lane.
+						// On an output-enabled final tail result: OutputBuffer[s/2][l] <- LaneResult[s][l].value.
+						// Integer s/2 selects the tail ALU's physical output pair; output_lane=l preserves the vector element.
 						for (integer output_lane = 0; output_lane < LANES; output_lane++)begin
 							output_value_q[ ((source_stage/2)*LANES+output_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_value[ (source_stage*LANES+output_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
 						end
@@ -775,7 +804,7 @@ module lpu_vxm_tile_execution #(
 							fault_o <= 1'b1;
 						end
 						feedback_valid_q[source_stage*LANES+:LANES] <= '1;
-						// feedback_lane is the completing tail's Lane; retain value and Original/Auxiliary metadata in that tail's slot.
+						// On a retained tail result: TailFeedback[s][l] <- LaneResult[s][l], including Original/Auxiliary data.
 						for (integer feedback_lane = 0; feedback_lane < LANES; feedback_lane++)begin
 							feedback_value_q[ (source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_value[ (source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
 							feedback_original_q[ (source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH] <= lane_result_original[ (source_stage*LANES+feedback_lane)*CONTAINER_WIDTH +: CONTAINER_WIDTH];
@@ -812,7 +841,8 @@ module lpu_vxm_tile_execution #(
 				(incoming_config.compute_dtype != VXM_FORMAT_FP32)))begin
 					fault_o <= 1'b1;
 				end
-				// queue is a logical Local instruction [0,7]; mirror it into physical Stages queue and queue+8.
+				// On configuration acceptance: ResidentInstruction[q]=ResidentInstruction[q+8]=LocalInstruction[q].
+				// Views name pending_instruction_q/local_config_instruction_i; Active[q]=Active[q+8]=local_config_active_i[q].
 				for (integer queue = 0; queue < VXM_LOCAL_QUEUE_COUNT; queue++)begin
 					active_stage_q[queue] <= local_config_active_i[queue];
 					active_stage_q[queue+VXM_LOCAL_QUEUE_COUNT] <= local_config_active_i[queue];

@@ -10,8 +10,11 @@ module lpu_sxm_subsystem #(
 
 	// A batch starts both engines only after completion control accepts the job.
 	input logic batch_job_i,
+	// Core mode: 0=full matrices, 1=vectors; the connected WriteTap path currently accepts matrix mode only.
 	input logic [1:0] batch_mode_i,
+	// Element-format code: 0=BF16, 1=FP32; this is not the number of bits in an element.
 	input logic [1:0] batch_dtype_i,
+	// Total matrices (matrix mode) or vector rows per source (standalone core vector mode), including the first item.
 	input logic [15:0] batch_count_i,
 	// Lane map packs [physical destination Tile][output Lane 0..7][3-bit input row/Lane selector].
 	// Tile map packs [INPUT block row / logical OUTPUT block column][TILE_INDEX_WIDTH-bit physical destination Tile].
@@ -37,9 +40,10 @@ module lpu_sxm_subsystem #(
 
 	// Streams pack [physical output Tile][Stream 0..31][Lane 0..7][8-bit byte], giving 64 bits/Stream.
 	// Commands pack [MEM group 0..3][bank 0..7][32-bit command]; targets pack [group][Tile][15-bit address].
-	// Tap-valid/sample indices are (group*8+bank)*T+Tile; these are hardware endpoints, not matrix coordinates.
+	// tap_data_valid_i[g][b][t]/tap_sample_o[g][b][t] are views by {MEM group,local bank,physical Tile}, not matrix axes.
 	// Native MEM/SRF status gates admission and confirms actual tap samples.
 	input logic resources_ready_i,
+	// First destination MEM SRAM row for the accepted matrix job; measured in rows, not bytes.
 	input logic [14:0] base_i,
 	input logic [3:0] mem_busy_i,
 	input logic [3:0] mem_fault_i,
@@ -53,6 +57,7 @@ module lpu_sxm_subsystem #(
 	output logic [4*T-1:0] target_tap_o,
 	output logic [4*T*15-1:0] target_address_o,
 	output logic [32*T-1:0] tap_sample_o,
+	// Job-total count of actual WriteTap byte-Stream samples; neither issued-command count nor matrix count.
 	output logic [31:0] committed_segments_o,
 	output logic done_o,
 	output logic busy_o,

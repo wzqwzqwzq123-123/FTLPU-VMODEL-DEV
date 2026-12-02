@@ -51,8 +51,8 @@ module lpu_mxm_control #(
   wire load_launch_fire=load_launch_i && load_launch_ready_o;
   wire compute_pop=compute_launch_fire && compute_head_valid;
   wire load_pop=load_launch_fire && load_head_valid;
-  wire compute_queue_enqueue=compute_enqueue_valid_i && !(compute_direct && compute_launch_ready_o);
-  wire load_queue_enqueue=load_enqueue_valid_i && !(load_direct && load_launch_ready_o);
+  wire compute_queue_enqueue=compute_enqueue_valid_i && !compute_direct;
+  wire load_queue_enqueue=load_enqueue_valid_i && !load_direct;
   logic [15:0] next_tag_q;
   localparam integer PAYLOAD_BITS=16+COMPUTE_INSTRUCTION_BITS;
   wire [ROWS*PAYLOAD_BITS-1:0] compute_payload;
