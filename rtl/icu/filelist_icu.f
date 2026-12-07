@@ -23,7 +23,7 @@ rtl/icu/icu_mem/lpu_mem_local_imem.sv
 rtl/icu/icu_mem/lpu_mem_imem_fetch.sv
 rtl/icu/icu_mem/lpu_mem_macro_decoder.sv
 rtl/icu/icu_mem/lpu_mem_macro_scheduler.sv
-rtl/icu/lpu_icu_native_instruction_decoder.sv
+rtl/icu/icu_mem/lpu_mem_native_instruction_decoder.sv
 rtl/icu/icu_mem/lpu_mem_macro_frontend.sv
 rtl/icu/icu_mem/lpu_mem_local_imem_frontend.sv
 rtl/icu/icu_mem/lpu_mem_subsystem.sv
@@ -38,10 +38,16 @@ rtl/icu/icu_qctl/lpu_qctl_load_manager.sv
 rtl/icu/icu_qctl/lpu_qctl_relay.sv
 rtl/icu/icu_qctl/lpu_qctl_relay_chain.sv
 rtl/icu/icu_qctl/lpu_qctl_controller.sv
+rtl/icu/icu_qctl/lpu_qctl_local_cache.sv
 rtl/icu/icu_qctl/lpu_qctl_endpoint.sv
 rtl/icu/icu_qctl/lpu_qctl_event_buffer.sv
 rtl/icu/icu_qctl/lpu_qctl_fabric.sv
 rtl/icu/icu_qctl/lpu_qctl_global_subsystem.sv
+rtl/icu/icu_sxm/lpu_sxm_isa_pkg.sv
+rtl/icu/icu_sxm/lpu_sxm_local_imem.sv
+rtl/icu/icu_sxm/lpu_sxm_imem_fetch.sv
+rtl/icu/icu_sxm/lpu_sxm_local_imem_frontend.sv
+rtl/icu/icu_sxm/lpu_sxm_run_2d_frontend.sv
 rtl/icu/icu_sxm/lpu_sxm_tp_program_frontend.sv
 rtl/icu/icu_vxm/lpu_vxm_sequential_decoder.sv
 rtl/icu/icu_vxm/lpu_vxm_local_imem_frontend.sv

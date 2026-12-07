@@ -20,15 +20,14 @@ module lpu_mxm_subsystem #(
 	// QCTL queue configuration. Packed lanes from LSB: Load, Compute, Dequant, Param Load, Backend.
 	input logic [4:0] qctl_configure_valid_i,
 	input logic [5*QCTL_ENTRY_COUNT_WIDTH-1:0] qctl_configure_count_i,
-	input logic [5*QCTL_GENERATION_WIDTH-1:0] qctl_configure_generation_i,
+	input logic [5*QCTL_GENERATION_WIDTH-1:0] qctl_load_generation_i,
 
-	// QCTL head lookup uses a queue-relative index and generation. The regional store returns the head or an error.
-	output logic [5*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_head_index_o,
-	output logic [5*QCTL_GENERATION_WIDTH-1:0] qctl_head_generation_o,
-	input logic [4:0] qctl_store_loaded_i,
-	input logic [4:0] qctl_head_valid_i,
-	input logic [5*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_head_record_i,
-	input logic [4:0] qctl_head_error_i,
+	// Queue-local QCTL load packets and cache handshake.
+	input logic [5-1:0] qctl_load_record_valid_i,
+	input logic [5*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_load_offset_i,
+	input logic [5*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_load_record_i,
+	output logic [5-1:0] qctl_load_ready_o,
+	output logic [5-1:0] qctl_loaded_o,
 
 	// QCTL event wait and consume. The event tag is shared; valid is per queue.
 	input logic [4:0] qctl_event_valid_i,
@@ -196,12 +195,15 @@ module lpu_mxm_subsystem #(
 				.clk_i, .rst_ni, .clear_i(program_reset_i), .run_i(run_i),
 				.configure_valid_i(qctl_configure_valid_i[qctl_stream]),
 				.configure_count_i(qctl_configure_count_i[qctl_stream*QCTL_ENTRY_COUNT_WIDTH+:QCTL_ENTRY_COUNT_WIDTH]),
-				.configure_generation_i(qctl_configure_generation_i[qctl_stream*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]),
-				.store_head_index_o(qctl_head_index_o[qctl_stream*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH]),
-				.store_head_generation_o(qctl_head_generation_o[qctl_stream*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]),
-				.store_loaded_i(qctl_store_loaded_i[qctl_stream]), .store_head_valid_i(qctl_head_valid_i[qctl_stream]),
-				.store_head_record_i(qctl_head_record_i[qctl_stream*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
-				.store_head_error_i(qctl_head_error_i[qctl_stream]),
+				.load_generation_i(qctl_load_generation_i[
+					qctl_stream*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]),
+				.load_record_valid_i(qctl_load_record_valid_i[qctl_stream]),
+				.load_offset_i(qctl_load_offset_i[
+					qctl_stream*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH]),
+				.load_record_i(qctl_load_record_i[
+					qctl_stream*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
+				.load_ready_o(qctl_load_ready_o[qctl_stream]),
+				.loaded_o(qctl_loaded_o[qctl_stream]),
 				.scheduler_cycle_i(qctl_scheduler_cycle_q[qctl_stream*32+:32]),
 				.scheduler_counter_ce_o(qctl_scheduler_counter_ce[qctl_stream]),
 				.event_valid_i(qctl_event_valid_i[qctl_stream]), .event_tag_i(qctl_event_tag_i),
@@ -219,7 +221,7 @@ module lpu_mxm_subsystem #(
 			// Count local schedule cycles only while this configured stream's QCTL controller enables progress.
 			always_ff @(posedge clk_i or negedge rst_ni) begin
 				if(!rst_ni) qctl_scheduler_cycle_q[qctl_stream*32+:32] <= '0;
-				else if(program_reset_i || qctl_configure_valid_i[qctl_stream])begin
+				else if(program_reset_i || (qctl_configure_valid_i[qctl_stream] && qctl_load_ready_o[qctl_stream]))begin
 					qctl_scheduler_cycle_q[qctl_stream*32+:32] <= '0;
 				end
 				else if(qctl_configured_o[qctl_stream] && qctl_scheduler_counter_ce[qctl_stream])begin
@@ -230,29 +232,77 @@ module lpu_mxm_subsystem #(
 		end
 	endgenerate
 
-	// Five Local iMEM Frontends share implementation, not storage or parser state.
+	// Five Streams each own peer iMEM and Macro Frontends.
 	generate
 		for(genvar frontend_stream = 0; frontend_stream < STREAM_COUNT; frontend_stream++)begin : gen_frontend
 			localparam integer TARGET_KIND = stream_target_kind(frontend_stream);
+			// Each handoff is local to this Stream; no stage is inserted between the siblings.
+			logic fetch_word_valid, fetch_word_ready, fetch_word_last;
+			logic [127:0] fetch_word;
+			logic queue_configured, queue_prime_started, queue_fetch_complete;
+			logic imem_fault, macro_fault, macro_idle;
+			logic [5:0] imem_fault_code;
+			logic decoder_done, scheduler_prime_ready;
+			logic [$clog2(ACTIVE_CONTEXTS+1)-1:0] active_count;
+
+			assign frontend_fault[frontend_stream] = imem_fault || macro_fault;
+			assign frontend_fault_code[frontend_stream*6+:6] = imem_fault ? imem_fault_code : (macro_fault ? 6'd5 : 6'd0);
+			// A full Active window can start while later Contexts wait for retirement.
+			assign frontend_ready[frontend_stream] = !queue_configured || (queue_prime_started && !frontend_fault[frontend_stream] &&
+				((!frontend_run[frontend_stream] && active_count == ACTIVE_CONTEXTS) ||
+				 (queue_fetch_complete && decoder_done && scheduler_prime_ready)));
+			assign frontend_idle[frontend_stream] = !queue_configured || (macro_idle && queue_fetch_complete && decoder_done);
+
 			lpu_mxm_local_imem_frontend #(
-				.TARGET_KIND(TARGET_KIND), .IMEM_DEPTH(IMEM_DEPTH), .ACTIVE_CONTEXTS(ACTIVE_CONTEXTS)
-			) u_frontend (
-				.clk_i, .rst_ni, .program_reset_i, .clear_i(1'b0),
+				.IMEM_DEPTH(IMEM_DEPTH)
+			) u_imem_frontend (
+				.clk_i,
+				.rst_ni(frontend_rst_ni),
 				.load_valid_i(write_fire_w && (program_target_kind_w == TARGET_KIND)),
-				.load_ready_o(frontend_load_ready[frontend_stream]), .load_address_i(program_address_i),
-				.load_data_i(program_data_i), .load_strb_i(program_strb_i), .load_last_i(program_last_i),
+				.load_ready_o(frontend_load_ready[frontend_stream]),
+				.load_address_i(program_address_i),
+				.load_data_i(program_data_i),
+				.load_strb_i(program_strb_i),
+				.load_last_i(program_last_i),
 				.prime_valid_i(prime_fire_w && (program_target_kind_w == TARGET_KIND)),
 				.prime_ready_o(frontend_prime_ready[frontend_stream]),
+				.fetch_word_valid_o(fetch_word_valid),
+				.fetch_word_ready_i(fetch_word_ready),
+				.fetch_word_o(fetch_word),
+				.fetch_word_last_o(fetch_word_last),
+				.configured_o(queue_configured),
+				.prime_started_o(queue_prime_started),
+				.fetch_complete_o(queue_fetch_complete),
+				.fault_o(imem_fault),
+				.fault_code_o(imem_fault_code)
+			);
+
+			lpu_mxm_macro_frontend #(
+				.QUEUE_KIND(frontend_stream),
+				.ACTIVE_CONTEXTS(ACTIVE_CONTEXTS),
+				.ACCUMULATOR_ROWS(8192)
+			) u_macro_frontend (
+				.clk_i,
+				.rst_ni(frontend_rst_ni),
 				.run_i(frontend_run[frontend_stream]),
+				.prime_i(queue_prime_started && !frontend_run[frontend_stream]),
 				.schedule_cycle_i(frontend_schedule_cycle[frontend_stream*32+:32]),
+				.fetch_word_valid_i(fetch_word_valid),
+				.fetch_word_ready_o(fetch_word_ready),
+				.fetch_word_i(fetch_word),
+				.fetch_word_last_i(fetch_word_last),
 				.issue_valid_o(frontend_issue_valid[frontend_stream]),
 				.issue_ready_i(frontend_issue_ready[frontend_stream]),
 				.issue_instruction_o(frontend_issue_instruction[frontend_stream*49+:49]),
 				.issue_cycle_o(frontend_issue_cycle[frontend_stream*32+:32]),
-				.configured_o(), .frontend_ready_o(frontend_ready[frontend_stream]),
-				.frontend_idle_o(frontend_idle[frontend_stream]),
-				.fault_o(frontend_fault[frontend_stream]),
-				.fault_code_o(frontend_fault_code[frontend_stream*6+:6])
+				.decoder_done_o(decoder_done),
+				.word_fifo_level_o(),
+				.context_fifo_level_o(),
+				.active_count_o(active_count),
+				.idle_o(macro_idle),
+				.prime_ready_o(scheduler_prime_ready),
+				.fault_o(macro_fault),
+				.fault_code_o()
 			);
 		end
 	endgenerate

@@ -3,7 +3,6 @@ module lpu_qctl_global_subsystem #(
 	parameter integer QUEUE_COUNT = lpu_qctl_pkg::QCTL_QUEUE_COUNT,
 	parameter integer QUEUE_ENTRY_LIMIT = 16,
 	parameter integer EVENT_DEPTH = 8,
-	parameter integer REGION_DEPTH = 64,
 	parameter integer RELAY_BUFFER_DEPTH = 2,
 	parameter integer GENERATION_WIDTH = 64,
 	parameter integer ADDRESS_WIDTH = TOTAL_CAPACITY <= 1 ? 1 : $clog2(TOTAL_CAPACITY),
@@ -30,18 +29,16 @@ module lpu_qctl_global_subsystem #(
 	input logic [ADDRESS_WIDTH-1:0] load_address_i,
 	input logic [lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] load_data_i,
 
-	// Regional-store configuration notifications to FU-local endpoints.
+	// Destination-indexed static load ports. Runtime never reads the Relay fabric.
+	input logic [QUEUE_COUNT-1:0] endpoint_load_ready_i,
 	output logic [QUEUE_COUNT-1:0] endpoint_configure_valid_o,
 	output logic [QUEUE_COUNT*ENTRY_COUNT_WIDTH-1:0] endpoint_configure_count_o,
-	output logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] endpoint_configure_generation_o,
+	output logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] endpoint_load_generation_o,
+	output logic [QUEUE_COUNT-1:0] endpoint_load_record_valid_o,
+	output logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] endpoint_load_offset_o,
+	output logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] endpoint_load_record_o,
 
-	// Per-queue head reads and validity/error from regional storage.
-	input logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] endpoint_head_index_i,
-	input logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] endpoint_head_generation_i,
-	output logic [QUEUE_COUNT-1:0] endpoint_store_loaded_o,
-	output logic [QUEUE_COUNT-1:0] endpoint_head_valid_o,
-	output logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] endpoint_head_record_o,
-	output logic [QUEUE_COUNT-1:0] endpoint_head_error_o,
+	input logic [QUEUE_COUNT-1:0] endpoint_loaded_i,
 
 	// External event injection and its backpressure status.
 	input logic event_in_valid_i,
@@ -88,6 +85,7 @@ module lpu_qctl_global_subsystem #(
 );
 	logic relay_packet_valid;
 	logic relay_packet_ready;
+	logic [QUEUE_COUNT-1:0] declared_queues;
 	logic relay_packet_kind;
 	logic [QUEUE_ID_WIDTH-1:0] relay_packet_queue;
 	logic [ENTRY_INDEX_WIDTH-1:0] relay_packet_offset;
@@ -101,22 +99,18 @@ module lpu_qctl_global_subsystem #(
 	logic manager_fault;
 	logic [3:0] manager_fault_code;
 
-	logic [QUEUE_COUNT-1:0] east_queue_configured;
-	logic [QUEUE_COUNT-1:0] west_queue_configured;
-	logic [QUEUE_COUNT-1:0] east_queue_loaded;
-	logic [QUEUE_COUNT-1:0] west_queue_loaded;
-	logic [QUEUE_COUNT-1:0] east_head_valid;
-	logic [QUEUE_COUNT-1:0] west_head_valid;
-	logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] east_head_record;
-	logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] west_head_record;
-	logic [QUEUE_COUNT-1:0] east_head_error;
-	logic [QUEUE_COUNT-1:0] west_head_error;
 	logic [QUEUE_COUNT-1:0] east_configure_valid;
-	logic [QUEUE_COUNT-1:0] west_configure_valid;
 	logic [QUEUE_COUNT*ENTRY_COUNT_WIDTH-1:0] east_configure_count;
+	logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] east_load_generation;
+	logic [QUEUE_COUNT-1:0] east_load_record_valid;
+	logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] east_load_offset;
+	logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] east_load_record;
+	logic [QUEUE_COUNT-1:0] west_configure_valid;
 	logic [QUEUE_COUNT*ENTRY_COUNT_WIDTH-1:0] west_configure_count;
-	logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] east_configure_generation;
-	logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] west_configure_generation;
+	logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] west_load_generation;
+	logic [QUEUE_COUNT-1:0] west_load_record_valid;
+	logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] west_load_offset;
+	logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] west_load_record;
 	logic east_chain_idle;
 	logic west_chain_idle;
 	logic east_chain_fault;
@@ -124,8 +118,6 @@ module lpu_qctl_global_subsystem #(
 	logic [3:0] east_chain_fault_code;
 	logic [3:0] west_chain_fault_code;
 
-	logic [QUEUE_COUNT-1:0] store_queue_configured;
-	logic [QUEUE_COUNT-1:0] store_queue_loaded;
 	logic [QUEUE_COUNT-1:0] event_wait;
 	logic [QUEUE_COUNT-1:0] event_consume;
 	logic [QUEUE_COUNT-1:0] event_buffer_valid;
@@ -147,20 +139,18 @@ module lpu_qctl_global_subsystem #(
 	assign packet_hemisphere_w = lpu_qctl_pkg::qctl_queue_hemisphere(relay_packet_queue);
 	// Backpressure comes from the one Relay chain that owns this packet's Queue.
 	assign relay_packet_ready = packet_hemisphere_w ? west_packet_ready : east_packet_ready;
-	assign store_queue_configured = east_queue_configured | west_queue_configured;
-	assign store_queue_loaded = east_queue_loaded | west_queue_loaded;
 	assign endpoint_configure_valid_o = east_configure_valid | west_configure_valid;
 	assign endpoint_configure_count_o = east_configure_count | west_configure_count;
-	assign endpoint_configure_generation_o = east_configure_generation | west_configure_generation;
-	assign endpoint_store_loaded_o = store_queue_loaded;
-	assign endpoint_head_valid_o = east_head_valid | west_head_valid;
-	assign endpoint_head_record_o = east_head_record | west_head_record;
-	assign endpoint_head_error_o = east_head_error | west_head_error;
+	assign endpoint_load_generation_o = east_load_generation | west_load_generation;
+	assign endpoint_load_record_valid_o = east_load_record_valid | west_load_record_valid;
+	assign endpoint_load_offset_o = east_load_offset | west_load_offset;
+	assign endpoint_load_record_o = east_load_record | west_load_record;
 	assign queue_active_o = endpoint_configured_i;
 	assign load_complete_o = manager_idle && east_chain_idle && west_chain_idle &&
-		&(store_queue_loaded | ~store_queue_configured) &&
-		!manager_fault && !east_chain_fault && !west_chain_fault;
-	assign all_primed_o = load_complete_o && &(endpoint_primed_i | ~endpoint_configured_i);
+		&(endpoint_loaded_i | ~endpoint_configured_i) && !fault_o;
+	// Include declarations still in transit. Record traffic can overlap START and RUN.
+	assign all_primed_o = rst_ni && !clear_i && !fault_o && !partition_valid_i &&
+		&(endpoint_primed_i | ~declared_queues);
 	assign all_done_o = &(endpoint_done_i | ~endpoint_configured_i);
 	assign fault_o = manager_fault || east_chain_fault || west_chain_fault ||
 		event_fault || fabric_fault || (|endpoint_fault_i);
@@ -196,11 +186,11 @@ module lpu_qctl_global_subsystem #(
 		.relay_packet_offset_o(relay_packet_offset), .relay_packet_count_o(relay_packet_count),
 		.relay_packet_generation_o(relay_packet_generation),
 		.relay_packet_record_o(relay_packet_record),
-		.idle_o(manager_idle), .fault_o(manager_fault), .fault_code_o(manager_fault_code)
+		.declared_queues_o(declared_queues), .idle_o(manager_idle), .fault_o(manager_fault), .fault_code_o(manager_fault_code)
 	);
 
 	lpu_qctl_relay_chain #(
-		.HEMISPHERE_ID(0), .QUEUE_COUNT(QUEUE_COUNT), .REGION_DEPTH(REGION_DEPTH),
+		.HEMISPHERE_ID(0), .QUEUE_COUNT(QUEUE_COUNT),
 		.BUFFER_DEPTH(RELAY_BUFFER_DEPTH), .QUEUE_ENTRY_LIMIT(QUEUE_ENTRY_LIMIT),
 		.GENERATION_WIDTH(GENERATION_WIDTH)
 	) u_east_relay_chain (
@@ -210,19 +200,19 @@ module lpu_qctl_global_subsystem #(
 		.packet_queue_i(relay_packet_queue), .packet_offset_i(relay_packet_offset),
 		.packet_count_i(relay_packet_count), .packet_generation_i(relay_packet_generation),
 		.packet_record_i(relay_packet_record),
-		.queue_head_index_i(endpoint_head_index_i),
-		.queue_head_generation_i(endpoint_head_generation_i),
-		.queue_configured_o(east_queue_configured), .queue_loaded_o(east_queue_loaded),
-		.queue_head_valid_o(east_head_valid), .queue_head_record_o(east_head_record),
-		.queue_head_error_o(east_head_error),
-		.configure_valid_o(east_configure_valid), .configure_count_o(east_configure_count),
-		.configure_generation_o(east_configure_generation),
+		.load_ready_i(endpoint_load_ready_i),
+		.configure_valid_o(east_configure_valid),
+		.configure_count_o(east_configure_count),
+		.load_generation_o(east_load_generation),
+		.load_record_valid_o(east_load_record_valid),
+		.load_offset_o(east_load_offset),
+		.load_record_o(east_load_record),
 		.idle_o(east_chain_idle), .fault_o(east_chain_fault),
 		.fault_code_o(east_chain_fault_code)
 	);
 
 	lpu_qctl_relay_chain #(
-		.HEMISPHERE_ID(1), .QUEUE_COUNT(QUEUE_COUNT), .REGION_DEPTH(REGION_DEPTH),
+		.HEMISPHERE_ID(1), .QUEUE_COUNT(QUEUE_COUNT),
 		.BUFFER_DEPTH(RELAY_BUFFER_DEPTH), .QUEUE_ENTRY_LIMIT(QUEUE_ENTRY_LIMIT),
 		.GENERATION_WIDTH(GENERATION_WIDTH)
 	) u_west_relay_chain (
@@ -232,13 +222,13 @@ module lpu_qctl_global_subsystem #(
 		.packet_queue_i(relay_packet_queue), .packet_offset_i(relay_packet_offset),
 		.packet_count_i(relay_packet_count), .packet_generation_i(relay_packet_generation),
 		.packet_record_i(relay_packet_record),
-		.queue_head_index_i(endpoint_head_index_i),
-		.queue_head_generation_i(endpoint_head_generation_i),
-		.queue_configured_o(west_queue_configured), .queue_loaded_o(west_queue_loaded),
-		.queue_head_valid_o(west_head_valid), .queue_head_record_o(west_head_record),
-		.queue_head_error_o(west_head_error),
-		.configure_valid_o(west_configure_valid), .configure_count_o(west_configure_count),
-		.configure_generation_o(west_configure_generation),
+		.load_ready_i(endpoint_load_ready_i),
+		.configure_valid_o(west_configure_valid),
+		.configure_count_o(west_configure_count),
+		.load_generation_o(west_load_generation),
+		.load_record_valid_o(west_load_record_valid),
+		.load_offset_o(west_load_offset),
+		.load_record_o(west_load_record),
 		.idle_o(west_chain_idle), .fault_o(west_chain_fault),
 		.fault_code_o(west_chain_fault_code)
 	);

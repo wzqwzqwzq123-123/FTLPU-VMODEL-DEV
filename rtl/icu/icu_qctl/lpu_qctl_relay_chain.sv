@@ -4,8 +4,6 @@ module lpu_qctl_relay_chain #(
 	parameter integer HEMISPHERE_ID = 0,
 	parameter integer RELAY_COUNT = 7,
 	parameter integer QUEUE_COUNT = lpu_qctl_pkg::QCTL_QUEUE_COUNT,
-	parameter integer LOCAL_QUEUE_COUNT = 18,
-	parameter integer REGION_DEPTH = 64,
 	parameter integer BUFFER_DEPTH = 2,
 	parameter integer QUEUE_ENTRY_LIMIT = 16,
 	parameter integer GENERATION_WIDTH = 64,
@@ -27,21 +25,16 @@ module lpu_qctl_relay_chain #(
 	input logic [GENERATION_WIDTH-1:0] packet_generation_i,
 	input logic [lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] packet_record_i,
 
-	// Regional store read interface: per-queue offset and generation in, head and validity status out.
-	input logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] queue_head_index_i,
-	input logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] queue_head_generation_i,
-	output logic [QUEUE_COUNT-1:0] queue_configured_o,
-	output logic [QUEUE_COUNT-1:0] queue_loaded_o,
-	output logic [QUEUE_COUNT-1:0] queue_head_valid_o,
-	output logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] queue_head_record_o,
-	output logic [QUEUE_COUNT-1:0] queue_head_error_o,
-
-	// Committed queue configuration notifications to the local QCTL endpoints.
+	// One destination-indexed ready and exclusive Partition/Record valid pair per Queue.
+	input logic [QUEUE_COUNT-1:0] load_ready_i,
 	output logic [QUEUE_COUNT-1:0] configure_valid_o,
 	output logic [QUEUE_COUNT*ENTRY_COUNT_WIDTH-1:0] configure_count_o,
-	output logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] configure_generation_o,
+	output logic [QUEUE_COUNT*GENERATION_WIDTH-1:0] load_generation_o,
+	output logic [QUEUE_COUNT-1:0] load_record_valid_o,
+	output logic [QUEUE_COUNT*ENTRY_INDEX_WIDTH-1:0] load_offset_o,
+	output logic [QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] load_record_o,
 
-	// Relay drain and sticky routing or storage fault.
+	// Transit drain and first route fault.
 	output logic idle_o,
 	output logic fault_o,
 	output logic [3:0] fault_code_o
@@ -64,25 +57,13 @@ module lpu_qctl_relay_chain #(
 	logic [RELAY_COUNT*GENERATION_WIDTH-1:0] relay_output_generation;
 	logic [RELAY_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] relay_output_record;
 
-	logic [RELAY_COUNT*QUEUE_COUNT-1:0] relay_queue_configured;
-	logic [RELAY_COUNT*QUEUE_COUNT-1:0] relay_queue_loaded;
-	logic [RELAY_COUNT*QUEUE_COUNT-1:0] relay_head_valid;
-	logic [RELAY_COUNT*QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] relay_head_record;
-	logic [RELAY_COUNT*QUEUE_COUNT-1:0] relay_head_error;
-	logic [RELAY_COUNT*QUEUE_COUNT-1:0] relay_configure_valid;
-	logic [RELAY_COUNT*QUEUE_COUNT*ENTRY_COUNT_WIDTH-1:0] relay_configure_count;
-	logic [RELAY_COUNT*QUEUE_COUNT*GENERATION_WIDTH-1:0] relay_configure_generation;
+	logic [RELAY_COUNT-1:0] relay_local_valid;
+	logic [RELAY_COUNT-1:0] relay_local_ready;
 	logic [RELAY_COUNT-1:0] relay_idle;
 	logic [RELAY_COUNT-1:0] relay_fault;
 	logic [RELAY_COUNT*4-1:0] relay_fault_code;
-	logic entry_hemisphere_valid_w;
-	logic entry_route_fault_q;
-
-	assign entry_hemisphere_valid_w = lpu_qctl_pkg::qctl_queue_valid(packet_queue_i) &&
-		(lpu_qctl_pkg::qctl_queue_hemisphere(packet_queue_i) == HEMISPHERE_ID);
-	assign relay_input_valid[0] = packet_valid_i && entry_hemisphere_valid_w && !entry_route_fault_q;
-	// A correctly routed packet follows Relay 0 ready; a wrong-Hemisphere packet is accepted as a route fault.
-	assign packet_ready_o = entry_hemisphere_valid_w ? relay_input_ready[0] : 1'b1;
+	assign relay_input_valid[0] = packet_valid_i;
+	assign packet_ready_o = relay_input_ready[0];
 	assign relay_input_kind[0] = packet_kind_i;
 	assign relay_input_queue[0+:QUEUE_ID_WIDTH] = packet_queue_i;
 	assign relay_input_offset[0+:ENTRY_INDEX_WIDTH] = packet_offset_i;
@@ -91,11 +72,11 @@ module lpu_qctl_relay_chain #(
 	assign relay_input_record[0+:lpu_qctl_pkg::QCTL_RECORD_WIDTH] = packet_record_i;
 	assign relay_output_ready[RELAY_COUNT-1] = 1'b1;
 	assign idle_o = (&relay_idle) && !packet_valid_i;
-	assign fault_o = entry_route_fault_q || (|relay_fault);
+	assign fault_o = |relay_fault;
 
 	// Preserve the first physical Relay fault code in chain order.
 	always_comb begin
-		fault_code_o = entry_route_fault_q ? 4'd7 : 4'd0;
+		fault_code_o = 4'd0;
 		for(integer relay_index = 0; relay_index < RELAY_COUNT; relay_index++)begin
 			if((fault_code_o == 0) && relay_fault[relay_index])begin
 				fault_code_o = relay_fault_code[relay_index*4+:4];
@@ -103,36 +84,35 @@ module lpu_qctl_relay_chain #(
 		end
 	end
 
-	// Merge disjoint per-Relay Queue ports into one Hemisphere-wide Queue interface.
-	always_comb begin
-		queue_configured_o = '0;
-		queue_loaded_o = '0;
-		queue_head_valid_o = '0;
-		queue_head_record_o = '0;
-		queue_head_error_o = '0;
-		configure_valid_o = '0;
-		configure_count_o = '0;
-		configure_generation_o = '0;
-		for(integer relay_index = 0; relay_index < RELAY_COUNT; relay_index++)begin
-			queue_configured_o = queue_configured_o |
-				relay_queue_configured[relay_index*QUEUE_COUNT+:QUEUE_COUNT];
-			queue_loaded_o = queue_loaded_o |
-				relay_queue_loaded[relay_index*QUEUE_COUNT+:QUEUE_COUNT];
-			queue_head_valid_o = queue_head_valid_o |
-				relay_head_valid[relay_index*QUEUE_COUNT+:QUEUE_COUNT];
-			queue_head_record_o = queue_head_record_o |
-				relay_head_record[relay_index*QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:
-				 QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH];
-			queue_head_error_o = queue_head_error_o |
-				relay_head_error[relay_index*QUEUE_COUNT+:QUEUE_COUNT];
-			configure_valid_o = configure_valid_o |
-				relay_configure_valid[relay_index*QUEUE_COUNT+:QUEUE_COUNT];
-			configure_count_o = configure_count_o |
-				relay_configure_count[relay_index*QUEUE_COUNT*ENTRY_COUNT_WIDTH+:
-				 QUEUE_COUNT*ENTRY_COUNT_WIDTH];
-			configure_generation_o = configure_generation_o |
-				relay_configure_generation[relay_index*QUEUE_COUNT*GENERATION_WIDTH+:
-				 QUEUE_COUNT*GENERATION_WIDTH];
+	// The owner index is static; a Relay can deliver to at most one queue each cycle.
+	for(genvar queue = 0; queue < QUEUE_COUNT; queue++)begin : gen_queue_port
+		localparam logic [QUEUE_ID_WIDTH-1:0] QUEUE_ID = QUEUE_ID_WIDTH'(queue);
+		localparam integer OWNER = lpu_qctl_pkg::qctl_queue_relay_index(QUEUE_ID);
+		if(lpu_qctl_pkg::qctl_queue_hemisphere(QUEUE_ID) == HEMISPHERE_ID &&
+			OWNER < RELAY_COUNT)begin : gen_owned
+			logic selected_w;
+			assign selected_w = relay_local_valid[OWNER] &&
+				(relay_input_queue[OWNER*QUEUE_ID_WIDTH+:QUEUE_ID_WIDTH] == QUEUE_ID);
+			assign configure_valid_o[queue] = selected_w &&
+				(relay_input_kind[OWNER] == lpu_qctl_pkg::QCTL_RELAY_PARTITION);
+			assign load_record_valid_o[queue] = selected_w &&
+				(relay_input_kind[OWNER] == lpu_qctl_pkg::QCTL_RELAY_RECORD);
+			assign configure_count_o[queue*ENTRY_COUNT_WIDTH+:ENTRY_COUNT_WIDTH] =
+				relay_input_count[OWNER*ENTRY_COUNT_WIDTH+:ENTRY_COUNT_WIDTH];
+			assign load_generation_o[queue*GENERATION_WIDTH+:GENERATION_WIDTH] =
+				relay_input_generation[OWNER*GENERATION_WIDTH+:GENERATION_WIDTH];
+			assign load_offset_o[queue*ENTRY_INDEX_WIDTH+:ENTRY_INDEX_WIDTH] =
+				relay_input_offset[OWNER*ENTRY_INDEX_WIDTH+:ENTRY_INDEX_WIDTH];
+			assign load_record_o[queue*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH] =
+				relay_input_record[OWNER*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH];
+		end
+		else begin : gen_unowned
+			assign configure_valid_o[queue] = 1'b0;
+			assign load_record_valid_o[queue] = 1'b0;
+			assign configure_count_o[queue*ENTRY_COUNT_WIDTH+:ENTRY_COUNT_WIDTH] = '0;
+			assign load_generation_o[queue*GENERATION_WIDTH+:GENERATION_WIDTH] = '0;
+			assign load_offset_o[queue*ENTRY_INDEX_WIDTH+:ENTRY_INDEX_WIDTH] = '0;
+			assign load_record_o[queue*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH] = '0;
 		end
 	end
 
@@ -157,11 +137,15 @@ module lpu_qctl_relay_chain #(
 					 lpu_qctl_pkg::QCTL_RECORD_WIDTH];
 			end
 
+			wire [QUEUE_ID_WIDTH-1:0] destination = relay_input_queue[relay_gen*QUEUE_ID_WIDTH+:QUEUE_ID_WIDTH];
+			// The route check in the Relay rejects out-of-range destinations before delivery.
+			assign relay_local_ready[relay_gen] = (destination < QUEUE_COUNT) && load_ready_i[destination];
+
 			lpu_qctl_relay #(
 				.HEMISPHERE_ID(HEMISPHERE_ID), .RELAY_INDEX(relay_gen),
 				.LAST_RELAY(relay_gen == RELAY_COUNT - 1),
-				.QUEUE_COUNT(QUEUE_COUNT), .LOCAL_QUEUE_COUNT(LOCAL_QUEUE_COUNT),
-				.REGION_DEPTH(REGION_DEPTH), .BUFFER_DEPTH(BUFFER_DEPTH),
+				.QUEUE_COUNT(QUEUE_COUNT),
+				.BUFFER_DEPTH(BUFFER_DEPTH),
 				.QUEUE_ENTRY_LIMIT(QUEUE_ENTRY_LIMIT), .GENERATION_WIDTH(GENERATION_WIDTH)
 			) u_relay (
 				.clk_i, .rst_ni, .clear_i,
@@ -189,35 +173,12 @@ module lpu_qctl_relay_chain #(
 					relay_gen*GENERATION_WIDTH+:GENERATION_WIDTH]),
 				.next_packet_record_o(relay_output_record[
 					relay_gen*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
-				.queue_head_index_i, .queue_head_generation_i,
-				.queue_configured_o(relay_queue_configured[relay_gen*QUEUE_COUNT+:QUEUE_COUNT]),
-				.queue_loaded_o(relay_queue_loaded[relay_gen*QUEUE_COUNT+:QUEUE_COUNT]),
-				.queue_head_valid_o(relay_head_valid[relay_gen*QUEUE_COUNT+:QUEUE_COUNT]),
-				.queue_head_record_o(relay_head_record[
-					relay_gen*QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:
-					 QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
-				.queue_head_error_o(relay_head_error[relay_gen*QUEUE_COUNT+:QUEUE_COUNT]),
-				.configure_valid_o(relay_configure_valid[relay_gen*QUEUE_COUNT+:QUEUE_COUNT]),
-				.configure_count_o(relay_configure_count[
-					relay_gen*QUEUE_COUNT*ENTRY_COUNT_WIDTH+:QUEUE_COUNT*ENTRY_COUNT_WIDTH]),
-				.configure_generation_o(relay_configure_generation[
-					relay_gen*QUEUE_COUNT*GENERATION_WIDTH+:QUEUE_COUNT*GENERATION_WIDTH]),
+				.local_packet_valid_o(relay_local_valid[relay_gen]),
+				.local_packet_ready_i(relay_local_ready[relay_gen]),
 				.idle_o(relay_idle[relay_gen]), .fault_o(relay_fault[relay_gen]),
 				.fault_code_o(relay_fault_code[relay_gen*4+:4])
 			);
 		end
 	endgenerate
 
-	// Reject packets sent to the wrong Hemisphere before they enter the chain.
-	always_ff @(posedge clk_i or negedge rst_ni) begin
-		if(!rst_ni)begin
-			entry_route_fault_q <= 1'b0;
-		end
-		else if(clear_i)begin
-			entry_route_fault_q <= 1'b0;
-		end
-		else if(packet_valid_i && packet_ready_o && !entry_hemisphere_valid_w)begin
-			entry_route_fault_q <= 1'b1;
-		end
-	end
 endmodule

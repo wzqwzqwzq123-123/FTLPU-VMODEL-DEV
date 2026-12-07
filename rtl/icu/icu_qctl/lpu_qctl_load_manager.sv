@@ -40,6 +40,7 @@ module lpu_qctl_load_manager #(
 	output logic [lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] relay_packet_record_o,
 
 	// Load manager drain and validation fault status.
+	output logic [QUEUE_COUNT-1:0] declared_queues_o,
 	output logic idle_o,
 	output logic fault_o,
 	output logic [3:0] fault_code_o
@@ -51,7 +52,6 @@ module lpu_qctl_load_manager #(
 	localparam logic [3:0] FAULT_LOAD_ADDRESS = 4'd4;
 	localparam logic [3:0] FAULT_LOAD_AMBIGUOUS = 4'd5;
 
-	logic directory_valid_q [0:QUEUE_COUNT-1];
 	logic [ADDRESS_WIDTH-1:0] directory_base_q [0:QUEUE_COUNT-1];
 	logic [ENTRY_COUNT_WIDTH-1:0] directory_count_q [0:QUEUE_COUNT-1];
 	logic [GENERATION_WIDTH-1:0] directory_generation_q [0:QUEUE_COUNT-1];
@@ -68,6 +68,7 @@ module lpu_qctl_load_manager #(
 	logic load_owner_multiple_w;
 	logic [QUEUE_ID_WIDTH-1:0] load_owner_queue_w;
 	logic [ENTRY_INDEX_WIDTH-1:0] load_owner_offset_w;
+	logic record_stalled_q;
 	logic partition_selected_w;
 	logic load_selected_w;
 	logic set_fault_w;
@@ -83,12 +84,12 @@ module lpu_qctl_load_manager #(
 
 	assign partition_end_w = {1'b0, partition_base_i} + partition_count_i;
 	assign allocated_count_next_w = allocated_count_q + partition_count_i;
-	assign partition_selected_w = partition_valid_i;
-	assign load_selected_w = !partition_valid_i && load_valid_i;
-	assign partition_ready_o = load_mode_i && !fault_q &&
+	assign partition_selected_w = partition_valid_i && !record_stalled_q;
+	assign load_selected_w = !partition_selected_w && load_valid_i;
+	assign partition_ready_o = load_mode_i && !fault_q && !record_stalled_q &&
 		(partition_invalid_w || partition_overlap_w || partition_capacity_error_w ||
 		 relay_packet_ready_i);
-	assign load_ready_o = load_mode_i && !fault_q && !partition_valid_i &&
+	assign load_ready_o = load_mode_i && !fault_q && !partition_selected_w &&
 		((!load_owner_found_w || load_owner_multiple_w) || relay_packet_ready_i);
 	// Partition wins over Record; either handshake may terminate as a local validation fault without emitting a Relay packet.
 	assign partition_fire_w = partition_valid_i && partition_ready_o;
@@ -104,16 +105,16 @@ module lpu_qctl_load_manager #(
 			(partition_count_i > QUEUE_ENTRY_LIMIT) ||
 			(partition_end_w > TOTAL_CAPACITY);
 		if(partition_queue_i < QUEUE_COUNT)begin
-			partition_invalid_w = partition_invalid_w || directory_valid_q[partition_queue_i];
+			partition_invalid_w = partition_invalid_w || declared_queues_o[partition_queue_i];
 		end
 	end
 
-	// Reject overlapping logical address ranges even though records are stored regionally.
+	// Reject overlapping logical address ranges even though each queue owns its physical cache.
 	always_comb begin
 		partition_overlap_w = 1'b0;
 		if(partition_count_i != 0)begin
 			for(integer queue_index = 0; queue_index < QUEUE_COUNT; queue_index++)begin
-				if(directory_valid_q[queue_index] && (directory_count_q[queue_index] != 0) &&
+				if(declared_queues_o[queue_index] && (directory_count_q[queue_index] != 0) &&
 					({1'b0, partition_base_i} <
 					 ({1'b0, directory_base_q[queue_index]} + directory_count_q[queue_index])) &&
 					({1'b0, directory_base_q[queue_index]} < partition_end_w))begin
@@ -123,19 +124,19 @@ module lpu_qctl_load_manager #(
 		end
 	end
 
-	// Enforce the global 512-entry logical capacity independently of regional limits.
+	// Enforce the global 512-entry logical capacity independently of per-queue limits.
 	always_comb begin
 		partition_capacity_error_w = allocated_count_next_w > TOTAL_CAPACITY;
 	end
 
-	// Resolve a legacy physical load address to exactly one configured Queue and Offset.
+	// Resolve a logical load address to exactly one configured Queue and Offset.
 	always_comb begin
 		load_owner_found_w = 1'b0;
 		load_owner_multiple_w = 1'b0;
 		load_owner_queue_w = '0;
 		load_owner_offset_w = '0;
 		for(integer queue_index = 0; queue_index < QUEUE_COUNT; queue_index++)begin
-			if(directory_valid_q[queue_index] &&
+			if(declared_queues_o[queue_index] &&
 				({1'b0, load_address_i} >= {1'b0, directory_base_q[queue_index]}) &&
 				({1'b0, load_address_i} <
 				 ({1'b0, directory_base_q[queue_index]} + directory_count_q[queue_index])))begin
@@ -151,7 +152,7 @@ module lpu_qctl_load_manager #(
 		end
 	end
 
-	// Partition packets have priority so their directory commit always precedes records.
+	// A new Partition wins arbitration; a Record already presented under stall keeps ownership.
 	always_comb begin
 		relay_packet_valid_o = 1'b0;
 		relay_packet_kind_o = lpu_qctl_pkg::QCTL_RELAY_PARTITION;
@@ -205,12 +206,26 @@ module lpu_qctl_load_manager #(
 		end
 	end
 
+	// Hold the winning Record source across downstream stalls. Upstream retains its payload until ready.
+	always_ff @(posedge clk_i or negedge rst_ni) begin
+		if(!rst_ni)begin
+			record_stalled_q <= 1'b0;
+		end
+		else if(clear_i || !load_mode_i || load_fire_w)begin
+			record_stalled_q <= 1'b0;
+		end
+		else if(relay_packet_valid_o && (relay_packet_kind_o == lpu_qctl_pkg::QCTL_RELAY_RECORD) &&
+			!relay_packet_ready_i)begin
+			record_stalled_q <= 1'b1;
+		end
+	end
+
 	// Store only logical partition metadata; QCTL Records never reside here.
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
 			allocated_count_q <= '0;
+			declared_queues_o <= '0;
 			for(integer queue_index = 0; queue_index < QUEUE_COUNT; queue_index++)begin
-				directory_valid_q[queue_index] <= 1'b0;
 				directory_base_q[queue_index] <= '0;
 				directory_count_q[queue_index] <= '0;
 				directory_generation_q[queue_index] <= '0;
@@ -218,8 +233,8 @@ module lpu_qctl_load_manager #(
 		end
 		else if(clear_i)begin
 			allocated_count_q <= '0;
+			declared_queues_o <= '0;
 			for(integer queue_index = 0; queue_index < QUEUE_COUNT; queue_index++)begin
-				directory_valid_q[queue_index] <= 1'b0;
 				directory_base_q[queue_index] <= '0;
 				directory_count_q[queue_index] <= '0;
 				directory_generation_q[queue_index] <= '0;
@@ -227,7 +242,7 @@ module lpu_qctl_load_manager #(
 		end
 		else if(partition_fire_w && !partition_invalid_w &&
 			!partition_overlap_w && !partition_capacity_error_w)begin
-			directory_valid_q[partition_queue_i] <= 1'b1;
+			declared_queues_o[partition_queue_i] <= 1'b1;
 			directory_base_q[partition_queue_i] <= partition_base_i;
 			directory_count_q[partition_queue_i] <= partition_count_i;
 			directory_generation_q[partition_queue_i] <= partition_generation_i;

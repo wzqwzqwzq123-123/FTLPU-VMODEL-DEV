@@ -14,7 +14,6 @@ module lpu_fu_subsystem_cluster #(
 	parameter integer QCTL_QUEUE_COUNT = 228,
 	parameter integer QCTL_TOTAL_CAPACITY = 512,
 	parameter integer QCTL_QUEUE_ENTRY_LIMIT = 16,
-	parameter integer QCTL_REGION_DEPTH = 64,
 	parameter integer QCTL_RELAY_BUFFER_DEPTH = 2,
 	parameter bit ENABLE_DATA_DMA = 1'b0,
 	parameter integer DATA_DMA_MEM_QUEUE_DEPTH = 2
@@ -226,13 +225,12 @@ module lpu_fu_subsystem_cluster #(
 	localparam integer QCTL_GENERATION_WIDTH = 64;
 	logic [QCTL_QUEUE_COUNT-1:0] qctl_configure_valid;
 	logic [QCTL_QUEUE_COUNT*QCTL_ENTRY_COUNT_WIDTH-1:0] qctl_configure_count;
-	logic [QCTL_QUEUE_COUNT*QCTL_GENERATION_WIDTH-1:0] qctl_configure_generation;
-	logic [QCTL_QUEUE_COUNT*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_head_index;
-	logic [QCTL_QUEUE_COUNT*QCTL_GENERATION_WIDTH-1:0] qctl_head_generation;
-	logic [QCTL_QUEUE_COUNT-1:0] qctl_store_loaded;
-	logic [QCTL_QUEUE_COUNT-1:0] qctl_head_valid;
-	logic [QCTL_QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_head_record;
-	logic [QCTL_QUEUE_COUNT-1:0] qctl_head_error;
+	logic [QCTL_QUEUE_COUNT*QCTL_GENERATION_WIDTH-1:0] qctl_load_generation;
+	logic [QCTL_QUEUE_COUNT-1:0] qctl_load_record_valid;
+	logic [QCTL_QUEUE_COUNT*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_load_offset;
+	logic [QCTL_QUEUE_COUNT*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_load_record;
+	logic [QCTL_QUEUE_COUNT-1:0] qctl_load_ready;
+	logic [QCTL_QUEUE_COUNT-1:0] qctl_loaded;
 	logic [QCTL_QUEUE_COUNT-1:0] qctl_event_valid;
 	logic [lpu_qctl_pkg::QCTL_OPERAND_WIDTH-1:0] qctl_event_tag;
 	logic [QCTL_QUEUE_COUNT-1:0] qctl_event_wait;
@@ -260,7 +258,8 @@ module lpu_fu_subsystem_cluster #(
 	assign schedule_cycle_o = schedule_cycle_q;
 	assign all_frontends_ready_o = (&mem_frontends_ready) && (&mxm_frontends_ready) && (&sxm_frontends_ready) && vxm_frontend_ready &&
 		(!ENABLE_QCTL || qctl_all_primed) && !frontend_fault_o;
-	assign all_frontends_idle_o = (&mem_frontends_idle) && (&mxm_frontends_idle) && (&sxm_frontends_idle) && vxm_frontend_idle;
+	assign all_frontends_idle_o = (&mem_frontends_idle) && (&mxm_frontends_idle) && (&sxm_frontends_idle) && vxm_frontend_idle &&
+		(!started_q || qctl_all_done);
 	logic [1:0] dma_mem_ready_by_hemisphere, dma_mem_response_by_hemisphere;
 	logic [1:0] dma_mem_error_by_hemisphere, dma_mem_pending_by_hemisphere;
 	logic [255:0] dma_mem_data_by_hemisphere [2];
@@ -278,32 +277,33 @@ module lpu_fu_subsystem_cluster #(
 	assign frontend_fault_code_o = ((|mem_frontend_fault) || (|mxm_frontend_fault) || (|sxm_frontend_fault) || vxm_fault_o) ?
 		FAULT_FRONTEND : ((ENABLE_QCTL && qctl_fault_o) ? FAULT_QCTL : FAULT_NONE);
 
-	// The global QCTL Subsystem owns load-time Relay stores and runtime shared resources.
-	// Queue-reader and Controller state remains physically beside each MEM/MXM Scheduler.
+	// The global QCTL Subsystem owns the load-only Relay fabric and shared runtime resources.
+	// Cache, Queue-reader and Controller state remains physically beside each MEM/MXM Scheduler.
 	generate
 		if(ENABLE_QCTL)begin : gen_qctl
+			logic partition_ready;
+			// Freeze the partition map at START; the Record port remains live in RUN.
+			assign qctl_partition_ready_o = !execution_run && partition_ready;
 			lpu_qctl_global_subsystem #(
 				.TOTAL_CAPACITY(QCTL_TOTAL_CAPACITY),
 				.QUEUE_COUNT(QCTL_QUEUE_COUNT),
 				.QUEUE_ENTRY_LIMIT(QCTL_QUEUE_ENTRY_LIMIT),
-				.REGION_DEPTH(QCTL_REGION_DEPTH),
 				.RELAY_BUFFER_DEPTH(QCTL_RELAY_BUFFER_DEPTH)
 			) u_qctl_global_subsystem (
-				.clk_i, .rst_ni, .clear_i(program_reset_i), .load_mode_i(qctl_load_mode_i),
-				.partition_valid_i(qctl_partition_valid_i), .partition_ready_o(qctl_partition_ready_o),
+				.clk_i, .rst_ni, .clear_i(program_reset_i), .load_mode_i(qctl_load_mode_i || execution_run),
+				.partition_valid_i(qctl_partition_valid_i && !execution_run), .partition_ready_o(partition_ready),
 				.partition_queue_i(qctl_partition_queue_i), .partition_base_i(qctl_partition_base_i),
 				.partition_count_i(qctl_partition_count_i), .partition_generation_i(qctl_partition_generation_i),
 				.load_valid_i(qctl_load_valid_i), .load_ready_o(qctl_load_ready_o),
 				.load_address_i(qctl_load_address_i), .load_data_i(qctl_load_data_i),
 				.endpoint_configure_valid_o(qctl_configure_valid),
 				.endpoint_configure_count_o(qctl_configure_count),
-				.endpoint_configure_generation_o(qctl_configure_generation),
-				.endpoint_head_index_i(qctl_head_index),
-				.endpoint_head_generation_i(qctl_head_generation),
-				.endpoint_store_loaded_o(qctl_store_loaded),
-				.endpoint_head_valid_o(qctl_head_valid),
-				.endpoint_head_record_o(qctl_head_record),
-				.endpoint_head_error_o(qctl_head_error),
+				.endpoint_load_generation_o(qctl_load_generation),
+				.endpoint_load_record_valid_o(qctl_load_record_valid),
+				.endpoint_load_offset_o(qctl_load_offset),
+				.endpoint_load_record_o(qctl_load_record),
+				.endpoint_load_ready_i(qctl_load_ready),
+				.endpoint_loaded_i(qctl_loaded),
 				.event_in_valid_i(qctl_event_valid_i), .event_in_ready_o(qctl_event_ready_o),
 				.event_in_tag_i(qctl_event_tag_i), .event_in_target_mask_i(qctl_event_target_mask_i),
 				.event_backpressure_o(qctl_event_backpressure_o),
@@ -339,11 +339,10 @@ module lpu_fu_subsystem_cluster #(
 			assign qctl_event_backpressure_o = qctl_event_valid_i;
 			assign qctl_configure_valid = '0;
 			assign qctl_configure_count = '0;
-			assign qctl_configure_generation = '0;
-			assign qctl_store_loaded = '0;
-			assign qctl_head_valid = '0;
-			assign qctl_head_record = '0;
-			assign qctl_head_error = '0;
+			assign qctl_load_generation = '0;
+			assign qctl_load_record_valid = '0;
+			assign qctl_load_offset = '0;
+			assign qctl_load_record = '0;
 			assign qctl_event_valid = '0;
 			assign qctl_event_tag = '0;
 			assign qctl_sync_release = '0;
@@ -445,23 +444,20 @@ module lpu_fu_subsystem_cluster #(
 				.qctl_configure_count_i(qctl_configure_count[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_COUNT_WIDTH+:
 					lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_COUNT_WIDTH]),
-				.qctl_configure_generation_i(qctl_configure_generation[
+				.qctl_load_generation_i(qctl_load_generation[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH+:
 					lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH]),
-				.qctl_head_index_o(qctl_head_index[
+				.qctl_load_record_valid_i(qctl_load_record_valid[
+					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
+				.qctl_load_offset_i(qctl_load_offset[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_INDEX_WIDTH+:
 					lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_INDEX_WIDTH]),
-				.qctl_head_generation_o(qctl_head_generation[
-					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH+:
-					lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH]),
-				.qctl_store_loaded_i(qctl_store_loaded[
-					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
-				.qctl_head_valid_i(qctl_head_valid[
-					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
-				.qctl_head_record_i(qctl_head_record[
+				.qctl_load_record_i(qctl_load_record[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:
 					lpu_pkg::MEM_BANKS_PER_HEMISPHERE*lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
-				.qctl_head_error_i(qctl_head_error[
+				.qctl_load_ready_o(qctl_load_ready[
+					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
+				.qctl_loaded_o(qctl_loaded[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
 				.qctl_event_valid_i(qctl_event_valid[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
@@ -645,48 +641,42 @@ module lpu_fu_subsystem_cluster #(
 						qctl_configure_count[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_ENTRY_COUNT_WIDTH+:QCTL_ENTRY_COUNT_WIDTH],
 						qctl_configure_count[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_ENTRY_COUNT_WIDTH+:QCTL_ENTRY_COUNT_WIDTH],
 						qctl_configure_count[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_ENTRY_COUNT_WIDTH+:QCTL_ENTRY_COUNT_WIDTH]}),
-					.qctl_configure_generation_i({
-						qctl_configure_generation[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_configure_generation[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_configure_generation[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_configure_generation[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_configure_generation[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]}),
-					.qctl_head_index_o({
-						qctl_head_index[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
-						qctl_head_index[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
-						qctl_head_index[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
-						qctl_head_index[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
-						qctl_head_index[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH]}),
-					.qctl_head_generation_o({
-						qctl_head_generation[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_head_generation[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_head_generation[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_head_generation[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
-						qctl_head_generation[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]}),
-					.qctl_store_loaded_i({
-						qctl_store_loaded[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
-						qctl_store_loaded[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
-						qctl_store_loaded[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
-						qctl_store_loaded[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
-						qctl_store_loaded[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
-					.qctl_head_valid_i({
-						qctl_head_valid[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
-						qctl_head_valid[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
-						qctl_head_valid[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
-						qctl_head_valid[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
-						qctl_head_valid[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
-					.qctl_head_record_i({
-						qctl_head_record[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
-						qctl_head_record[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
-						qctl_head_record[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
-						qctl_head_record[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
-						qctl_head_record[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]}),
-					.qctl_head_error_i({
-						qctl_head_error[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
-						qctl_head_error[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
-						qctl_head_error[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
-						qctl_head_error[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
-						qctl_head_error[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
+					.qctl_load_generation_i({
+						qctl_load_generation[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
+						qctl_load_generation[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
+						qctl_load_generation[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
+						qctl_load_generation[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH],
+						qctl_load_generation[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]}),
+					.qctl_load_record_valid_i({
+						qctl_load_record_valid[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
+						qctl_load_record_valid[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
+						qctl_load_record_valid[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
+						qctl_load_record_valid[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
+						qctl_load_record_valid[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
+					.qctl_load_offset_i({
+						qctl_load_offset[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
+						qctl_load_offset[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
+						qctl_load_offset[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
+						qctl_load_offset[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH],
+						qctl_load_offset[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH]}),
+					.qctl_load_record_i({
+						qctl_load_record[(QCTL_MXM_BACKEND_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
+						qctl_load_record[(QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
+						qctl_load_record[(QCTL_MXM_DEQUANT_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
+						qctl_load_record[(QCTL_MXM_COMPUTE_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH],
+						qctl_load_record[(QCTL_MXM_LOAD_BASE+MXM_INDEX)*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]}),
+					.qctl_load_ready_o({
+						qctl_load_ready[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
+						qctl_load_ready[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
+						qctl_load_ready[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
+						qctl_load_ready[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
+						qctl_load_ready[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
+					.qctl_loaded_o({
+						qctl_loaded[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
+						qctl_loaded[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
+						qctl_loaded[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
+						qctl_loaded[QCTL_MXM_COMPUTE_BASE+MXM_INDEX],
+						qctl_loaded[QCTL_MXM_LOAD_BASE+MXM_INDEX]}),
 					.qctl_event_valid_i({qctl_event_valid[QCTL_MXM_BACKEND_BASE+MXM_INDEX],
 						qctl_event_valid[QCTL_MXM_PARAM_LOAD_BASE+MXM_INDEX],
 						qctl_event_valid[QCTL_MXM_DEQUANT_BASE+MXM_INDEX],
@@ -878,5 +868,3 @@ module lpu_fu_subsystem_cluster #(
 		.conflict_o(vxm_stream_conflict)
 	);
 endmodule
-
-

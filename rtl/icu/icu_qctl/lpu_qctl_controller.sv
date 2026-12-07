@@ -39,7 +39,6 @@ module lpu_qctl_controller (
 	output logic [3:0] fault_code_o
 );
 	localparam logic [3:0] FAULT_NONE = 4'd0;
-	localparam logic [3:0] FAULT_NOT_PRIMED = 4'd1;
 	localparam logic [3:0] FAULT_BOUNDARY_MISSED = 4'd2;
 	localparam logic [3:0] FAULT_RECORD = 4'd3;
 
@@ -217,11 +216,7 @@ module lpu_qctl_controller (
 	always_comb begin
 		set_fault_w = 1'b0;
 		set_fault_code_w = FAULT_NONE;
-		if(run_i && configured_i && !primed_i)begin
-			set_fault_w = 1'b1;
-			set_fault_code_w = FAULT_NOT_PRIMED;
-		end
-		else if(boundary_missed_w)begin
+		if(boundary_missed_w)begin
 			set_fault_w = 1'b1;
 			set_fault_code_w = FAULT_BOUNDARY_MISSED;
 		end

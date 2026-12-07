@@ -28,18 +28,17 @@ module lpu_mem_subsystem #(
 	input logic run_i,
 	input logic [31:0] schedule_cycle_i,
 
-	// QCTL queue configuration from the regional store.
+	// Queue-local QCTL load packets and cache handshake.
 	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_configure_valid_i,
 	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_COUNT_WIDTH-1:0] qctl_configure_count_i,
-	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH-1:0] qctl_configure_generation_i,
+	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH-1:0] qctl_load_generation_i,
 
-	// QCTL head lookup uses a queue-relative index and generation. The regional store returns the head or an error.
-	output logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_head_index_o,
-	output logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_GENERATION_WIDTH-1:0] qctl_head_generation_o,
-	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_store_loaded_i,
-	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_head_valid_i,
-	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_head_record_i,
-	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_head_error_i,
+	// Queue-local QCTL load packets and cache handshake.
+	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_load_record_valid_i,
+	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*QCTL_ENTRY_INDEX_WIDTH-1:0] qctl_load_offset_i,
+	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE*lpu_qctl_pkg::QCTL_RECORD_WIDTH-1:0] qctl_load_record_i,
+	output logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_load_ready_o,
+	output logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_loaded_o,
 
 	// QCTL event wait and consume. The event tag is shared; valid is per queue.
 	input logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] qctl_event_valid_i,
@@ -260,17 +259,15 @@ module lpu_mem_subsystem #(
 				.configure_valid_i(qctl_configure_valid_i[queue_gen]),
 				.configure_count_i(qctl_configure_count_i[
 					queue_gen*QCTL_ENTRY_COUNT_WIDTH+:QCTL_ENTRY_COUNT_WIDTH]),
-				.configure_generation_i(qctl_configure_generation_i[
+				.load_generation_i(qctl_load_generation_i[
 					queue_gen*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]),
-				.store_head_index_o(qctl_head_index_o[
+				.load_record_valid_i(qctl_load_record_valid_i[queue_gen]),
+				.load_offset_i(qctl_load_offset_i[
 					queue_gen*QCTL_ENTRY_INDEX_WIDTH+:QCTL_ENTRY_INDEX_WIDTH]),
-				.store_head_generation_o(qctl_head_generation_o[
-					queue_gen*QCTL_GENERATION_WIDTH+:QCTL_GENERATION_WIDTH]),
-				.store_loaded_i(qctl_store_loaded_i[queue_gen]),
-				.store_head_valid_i(qctl_head_valid_i[queue_gen]),
-				.store_head_record_i(qctl_head_record_i[
+				.load_record_i(qctl_load_record_i[
 					queue_gen*lpu_qctl_pkg::QCTL_RECORD_WIDTH+:lpu_qctl_pkg::QCTL_RECORD_WIDTH]),
-				.store_head_error_i(qctl_head_error_i[queue_gen]),
+				.load_ready_o(qctl_load_ready_o[queue_gen]),
+				.loaded_o(qctl_loaded_o[queue_gen]),
 				.scheduler_cycle_i(qctl_scheduler_cycle_q),
 				.scheduler_counter_ce_o(qctl_scheduler_counter_ce),
 				.event_valid_i(qctl_event_valid_i[queue_gen]), .event_tag_i(qctl_event_tag_i),
@@ -296,7 +293,7 @@ module lpu_mem_subsystem #(
 				if(!rst_ni)begin
 					qctl_scheduler_cycle_q <= '0;
 				end
-				else if(program_reset_i || qctl_configure_valid_i[queue_gen])begin
+				else if(program_reset_i || (qctl_configure_valid_i[queue_gen] && qctl_load_ready_o[queue_gen]))begin
 					qctl_scheduler_cycle_q <= '0;
 				end
 				else begin
@@ -541,5 +538,3 @@ module lpu_mem_subsystem #(
 		end
 	endgenerate
 endmodule
-
-
