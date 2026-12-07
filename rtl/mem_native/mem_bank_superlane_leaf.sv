@@ -42,6 +42,10 @@ module mem_bank_superlane_leaf #(
 
     localparam [2:0] MEM_OPCODE_READ  = 3'b000;
     localparam [2:0] MEM_OPCODE_WRITE = 3'b001;
+    localparam [2:0] MEM_OPCODE_DIAGONAL_READ = 3'd5;
+    localparam [2:0] MEM_OPCODE_DIAGONAL_WRITE = 3'd6;
+    wire read_opcode = cmd_opcode_i == MEM_OPCODE_READ || cmd_opcode_i == MEM_OPCODE_DIAGONAL_READ;
+    wire write_opcode = cmd_opcode_i == MEM_OPCODE_WRITE || cmd_opcode_i == MEM_OPCODE_DIAGONAL_WRITE;
 
     // IMPLEMENTATION CHOICE: the specification does not freeze numeric fault
     // encoding. These symbolic values are local to this first leaf model.
@@ -99,15 +103,15 @@ module mem_bank_superlane_leaf #(
             fault_code_o     <= MEM_FAULT_NONE;
 
             if (cmd_valid_i &&
-                (cmd_opcode_i == MEM_OPCODE_READ || cmd_opcode_i == MEM_OPCODE_WRITE) &&
-                !(cmd_opcode_i == MEM_OPCODE_READ && cmd_preserve_i) &&
+                (read_opcode || write_opcode) &&
+                !(read_opcode && cmd_preserve_i) &&
                 (cmd_row_i >= P_MEM_BANK_DEPTH_ROWS || cmd_row_i >= P_MEM_ACTIVE_ROWS)) begin
                 // Reject before any array access, even for a missing Tap.
                 fault_valid_o <= 1'b1;
                 fault_code_o  <= MEM_FAULT_INVALID_ADDRESS;
             end else if (cmd_valid_i) begin
                 case (cmd_opcode_i)
-                    MEM_OPCODE_READ: begin
+                    MEM_OPCODE_READ, MEM_OPCODE_DIAGONAL_READ: begin
                         if (cmd_preserve_i) begin
                             // preserve is not legal for Read.
                             fault_valid_o <= 1'b1;
@@ -120,8 +124,11 @@ module mem_bank_superlane_leaf #(
                         end
                     end
 
-                    MEM_OPCODE_WRITE: begin
-                        if (cmd_preserve_i) begin
+                    MEM_OPCODE_WRITE, MEM_OPCODE_DIAGONAL_WRITE: begin
+                        if (cmd_preserve_i && (cmd_opcode_i == MEM_OPCODE_DIAGONAL_WRITE)) begin
+                            fault_valid_o <= 1'b1;
+                            fault_code_o <= MEM_FAULT_ILLEGAL_OPCODE;
+                        end else if (cmd_preserve_i) begin
                             // WriteTap: invalid input is a tile-local no-op.
                             if (stream_valid_i) begin
                                 mem_array[cmd_row_i] <= stream_data_i;

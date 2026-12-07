@@ -1,8 +1,6 @@
 module lpu_mem_macro_decoder #(
 	// Enable only on an instruction path with a diagonal-capable consumer.
-	parameter bit ENABLE_DIAGONAL_OPS = 1'b0,
-	parameter bit SXM_STREAM = 1'b0,
-	parameter bit SXM_ROTATE = 1'b0
+	parameter bit ENABLE_DIAGONAL_OPS = 1'b0
 ) (
 	input  logic        clk_i,
 	input  logic        rst_ni,
@@ -39,10 +37,10 @@ module lpu_mem_macro_decoder #(
 	output logic [3:0]  fault_code_o
 );
 	localparam integer RESERVOIR_BITS = 288;
-	// SXM has no initial row address and carries its operand after the template header.
-	localparam logic [8:0] INITIAL_WIDTH = SXM_STREAM ? 9'd32 : 9'd45;
-	localparam logic [8:0] EXTENDED_HEADER_WIDTH = SXM_STREAM ? 9'd1 : 9'd33;
-	localparam logic [8:0] COMPACT_HEADER_WIDTH = SXM_STREAM ? 9'd3 : 9'd11;
+	// Initial state holds the absolute cycle and 13-bit bank-local SRAM row.
+	localparam logic [8:0] INITIAL_WIDTH = 9'd45;
+	localparam logic [8:0] EXTENDED_HEADER_WIDTH = 9'd33;
+	localparam logic [8:0] COMPACT_HEADER_WIDTH = 9'd11;
 	localparam logic [1:0] MEM_ADDRESS_TARGET = 2'd1;
 
 	localparam logic [3:0] FAULT_NONE = 4'd0;
@@ -137,11 +135,8 @@ module lpu_mem_macro_decoder #(
 	logic template_extended_q;
 	logic [1:0] template_shape_q;
 	logic [31:0] template_native_q;
-	logic [209:0] template_payload_q;
-	logic sxm_fifo_image_q;
-	logic [7:0] sxm_operand_width_w;
+	logic [193:0] template_payload_q;
 	logic [193:0] template_schedule_bits_w;
-	logic [31:0] decoded_native_w;
 	logic [7:0] template_payload_count_q;
 	logic [7:0] template_payload_target_q;
 	logic [31:0] template_inner_count_q;
@@ -252,11 +247,10 @@ module lpu_mem_macro_decoder #(
 	assign context_fire = context_valid_o && context_ready_i;
 
 	// ISA v0.4 section 3.4: normal MEM uses bit 1 as the queue enable.
-	localparam bit ORDINARY_MEM = !SXM_STREAM && !ENABLE_DIAGONAL_OPS;
+	localparam bit ORDINARY_MEM = !ENABLE_DIAGONAL_OPS;
 	logic control_enabled_w;
-	assign control_enabled_w = (ENABLE_DIAGONAL_OPS && !SXM_STREAM) || word_i[1];
-	assign control_reserved_illegal_w = (word_i[95:29] != '0) || (!SXM_STREAM && word_i[28]) ||
-		(SXM_STREAM && SXM_ROTATE && word_i[1] && (word_i[27:4] != 0) && !word_i[28]);
+	assign control_enabled_w = ENABLE_DIAGONAL_OPS || word_i[1];
+	assign control_reserved_illegal_w = word_i[95:28] != '0;
 	assign control_legal_w = word_i[0] && (word_i[3:2] == 2'b01) && !control_reserved_illegal_w;
 	assign run_length_value_w = {1'b0, reservoir_q[15:0]} + 17'd1;
 	assign template_remaining_width_w = template_payload_target_q - template_payload_count_q;
@@ -264,8 +258,8 @@ module lpu_mem_macro_decoder #(
 	// Widen the cycle and signed 13-bit MEM SRAM row address sums so overflow is checked before truncating.
 	assign delta_start_sum_w = {1'b0, running_start_cycle_q} + {1'b0, pending_delta_start_q};
 	assign delta_address_sum_w = $signed({21'd0, running_address_q}) + $signed({{2{pending_delta_operand_q[31]}}, pending_delta_operand_q});
-	assign delta_illegal_w = delta_start_sum_w[32] || (SXM_STREAM ? (pending_delta_operand_q != 0) :
-		((delta_address_sum_w < 0) || (delta_address_sum_w > 34'sd8191)));
+	assign delta_illegal_w = delta_start_sum_w[32] ||
+		(delta_address_sum_w < 0) || (delta_address_sum_w > 34'sd8191);
 
 	assign context_valid_o = ctrl_output_context_valid_w;
 	assign context_instruction_o = context_instruction_q;
@@ -301,10 +295,8 @@ module lpu_mem_macro_decoder #(
 	);
 		begin
 			mem_instruction_with_address = native_instruction;
-			if(!SXM_STREAM)begin
-				mem_instruction_with_address[30:28] = 3'd0;
-				mem_instruction_with_address[27:15] = address;
-			end
+			mem_instruction_with_address[30:28] = 3'd0;
+			mem_instruction_with_address[27:15] = address;
 		end
 	endfunction
 
@@ -322,14 +314,7 @@ module lpu_mem_macro_decoder #(
 		endcase
 	end
 
-	// T/P stream Macro prefixes a 15-bit operand; full FIFO T uses a 16-bit operand
-	// ending in selector 13. A private bit 15 distinguishes the two T issue operations.
-	assign sxm_operand_width_w = sxm_fifo_image_q ? 8'd16 : 8'd15;
-	assign template_schedule_bits_w = !SXM_STREAM ? template_payload_q[193:0] :
-		(sxm_fifo_image_q ? template_payload_q[16+:194] : template_payload_q[15+:194]);
-	assign decoded_native_w = !SXM_STREAM ? template_native_q :
-		(sxm_fifo_image_q ? {16'd0, 1'b1, 2'b00, 1'b1, template_payload_q[11:0]} :
-		 {17'd0, template_payload_q[14:0]});
+	assign template_schedule_bits_w = template_payload_q;
 
 	// Normalize Compact and Extended schedule payloads to the common Context shape.
 	always_comb begin
@@ -339,7 +324,7 @@ module lpu_mem_macro_decoder #(
 		decoded_outer_count_w = 32'd1;
 		decoded_outer_interval_w = 32'd1;
 		decoded_outer_stride_w = 32'sd0;
-		decoded_target_w = SXM_STREAM ? 2'd0 : MEM_ADDRESS_TARGET;
+		decoded_target_w = MEM_ADDRESS_TARGET;
 
 		if(template_extended_q)begin
 			decoded_inner_count_w = template_schedule_bits_w[31:0];
@@ -380,21 +365,12 @@ module lpu_mem_macro_decoder #(
 	// Extended templates carry opcodes 5/6 for DiagonalRead/Write on opted-in paths.
 	// Compact templates remain READ/WRITE only. Reserved bits and the WRITE-only tap still apply.
 	always_comb begin
-		if(SXM_STREAM)begin
-			// A two-byte-plane stream pair cannot cross either direction's boundary.
-			decoded_native_illegal_w = (sxm_fifo_image_q && (template_payload_q[15:12] != 4'd13)) ||
-				(!SXM_ROTATE && (decoded_native_w[14:13] != 0)) ||
-				(decoded_native_w[12] && ((decoded_native_w[4:0] == 5'd31) ||
-				(decoded_native_w[10:6] == 5'd31)));
-		end
-		else begin
-			decoded_native_illegal_w = (template_native_q[30:28] != 3'd0) ||
-				!((template_native_q[2:0] == 3'd0) || (template_native_q[2:0] == 3'd1) ||
-				(template_native_q[2:0] == 3'd3) || (template_native_q[2:0] == 3'd4) ||
-				(ENABLE_DIAGONAL_OPS && ((template_native_q[2:0] == 3'd5) ||
-				(template_native_q[2:0] == 3'd6)))) ||
-				(template_native_q[31] && (template_native_q[2:0] != 3'd1));
-		end
+		decoded_native_illegal_w = (template_native_q[30:28] != 3'd0) ||
+			!((template_native_q[2:0] == 3'd0) || (template_native_q[2:0] == 3'd1) ||
+			(template_native_q[2:0] == 3'd3) || (template_native_q[2:0] == 3'd4) ||
+			(ENABLE_DIAGONAL_OPS && ((template_native_q[2:0] == 3'd5) ||
+			(template_native_q[2:0] == 3'd6)))) ||
+			(template_native_q[31] && (template_native_q[2:0] != 3'd1));
 	end
 
 	// The inner span is measured in cycles from the first to the last issue of one row.
@@ -402,8 +378,7 @@ module lpu_mem_macro_decoder #(
 
 	// Validate the normalized schedule independently of native instruction legality.
 	always_comb begin
-		decoded_schedule_illegal_w = (decoded_target_w != (SXM_STREAM ? 2'd0 : MEM_ADDRESS_TARGET)) ||
-			(SXM_STREAM && ((decoded_inner_stride_w != 0) || (decoded_outer_stride_w != 0))) ||
+		decoded_schedule_illegal_w = (decoded_target_w != MEM_ADDRESS_TARGET) ||
 			(decoded_inner_count_w == 32'd0) || (decoded_inner_interval_w == 32'd0) ||
 			(decoded_outer_count_w == 32'd0) || (decoded_outer_interval_w == 32'd0) ||
 			((decoded_outer_count_w > 32'd1) && ({32'd0, decoded_outer_interval_w} <= decoded_inner_span_w));
@@ -894,14 +869,12 @@ module lpu_mem_macro_decoder #(
 			control_received_q <= 1'b0;
 			first_macro_pending_q <= 1'b0;
 			queue_macro_remaining_q <= '0;
-			sxm_fifo_image_q <= 1'b0;
 			run_macro_remaining_q <= '0;
 		end
 		else begin
 			if(ctrl_idle_global_accept_control_w && control_legal_w)begin
 				control_received_q <= 1'b1;
 				queue_macro_remaining_q <= control_enabled_w ? word_i[27:4] : '0;
-				sxm_fifo_image_q <= SXM_STREAM && !SXM_ROTATE && !word_i[28];
 				first_macro_pending_q <= control_enabled_w && (word_i[27:4] != 24'd0);
 			end
 
@@ -943,8 +916,7 @@ module lpu_mem_macro_decoder #(
 				template_phase_q <= TEMPLATE_PHASE_PAYLOAD;
 			end
 			else if(ctrl_template_capture_compact_w)begin
-				// A scalar SXM template has no schedule bits, but still carries its operand.
-				template_phase_q <= (!SXM_STREAM && (compact_payload_target_w == 8'd0)) ?
+				template_phase_q <= (compact_payload_target_w == 8'd0) ?
 					TEMPLATE_PHASE_VALIDATE : TEMPLATE_PHASE_PAYLOAD;
 			end
 			else if(ctrl_template_capture_payload_w && ((template_payload_count_q + template_chunk_width_w) == template_payload_target_q))begin
@@ -1007,7 +979,7 @@ module lpu_mem_macro_decoder #(
 		else begin
 			if(ctrl_init_global_capture_state_w)begin
 				running_start_cycle_q <= reservoir_q[31:0];
-				running_address_q <= SXM_STREAM ? '0 : reservoir_q[44:32];
+				running_address_q <= reservoir_q[44:32];
 			end
 			else if(ctrl_apply_delta_update_state_w)begin
 				running_start_cycle_q <= delta_start_sum_w[31:0];
@@ -1059,7 +1031,7 @@ module lpu_mem_macro_decoder #(
 				template_native_q <= reservoir_q[32:1];
 				template_payload_q <= '0;
 				template_payload_count_q <= 8'd0;
-				template_payload_target_q <= 8'd194 + (SXM_STREAM ? sxm_operand_width_w : 8'd0);
+				template_payload_target_q <= 8'd194;
 			end
 			else if(ctrl_template_capture_compact_w)begin
 				template_extended_q <= 1'b0;
@@ -1067,7 +1039,7 @@ module lpu_mem_macro_decoder #(
 				template_native_q <= compact_native_w;
 				template_payload_q <= '0;
 				template_payload_count_q <= 8'd0;
-				template_payload_target_q <= compact_payload_target_w + (SXM_STREAM ? sxm_operand_width_w : 8'd0);
+				template_payload_target_q <= compact_payload_target_w;
 			end
 			else if(ctrl_template_capture_payload_w)begin
 				for(template_bit_index = 0; template_bit_index < 64; template_bit_index = template_bit_index + 1)begin
@@ -1079,7 +1051,6 @@ module lpu_mem_macro_decoder #(
 			end
 
 			if(ctrl_template_latch_schedule_w)begin
-				template_native_q <= decoded_native_w;
 				template_inner_count_q <= decoded_inner_count_w;
 				template_inner_interval_q <= decoded_inner_interval_w;
 				template_inner_stride_q <= decoded_inner_stride_w;
@@ -1108,7 +1079,7 @@ module lpu_mem_macro_decoder #(
 		end
 		else begin
 			if(ctrl_template_load_initial_context_w)begin
-				context_instruction_q <= mem_instruction_with_address(decoded_native_w, running_address_q);
+				context_instruction_q <= mem_instruction_with_address(template_native_q, running_address_q);
 				context_start_cycle_q <= running_start_cycle_q;
 				context_inner_count_q <= decoded_inner_count_w;
 				context_inner_interval_q <= decoded_inner_interval_w;

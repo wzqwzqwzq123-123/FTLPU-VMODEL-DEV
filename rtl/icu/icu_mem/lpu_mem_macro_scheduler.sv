@@ -1,8 +1,6 @@
 module lpu_mem_macro_scheduler #(
 	parameter integer ACTIVE_CONTEXTS = 4,
-	parameter bit ENABLE_DIAGONAL_OPS = 1'b0,
-	parameter bit SXM_STREAM = 1'b0,
-	parameter bit SXM_ROTATE = 1'b0
+	parameter bit ENABLE_DIAGONAL_OPS = 1'b0
 ) (
 	// Clock, reset and execution control.
 	input  logic        clk_i,
@@ -161,9 +159,7 @@ module lpu_mem_macro_scheduler #(
 		begin
 			context_to_mem_instruction = '0;
 			context_to_mem_instruction[31:0] = native_instruction;
-			if(!SXM_STREAM)begin
-				context_to_mem_instruction[27:15] = address;
-			end
+			context_to_mem_instruction[27:15] = address;
 		end
 	endfunction
 
@@ -226,23 +222,13 @@ module lpu_mem_macro_scheduler #(
 
 	// Admit 5/6 only for an opted-in consumer. All opcodes still use the same bank row and deadline checks.
 	always_comb begin
-		if(SXM_STREAM)begin
-			// Bit 15 is the normalized full FIFO T tag, never legal on P.
-			native_instruction_illegal_w = (context_instruction_i[31:16] != 0) ||
-				(SXM_ROTATE && context_instruction_i[15]) ||
-				(!SXM_ROTATE && (context_instruction_i[14:13] != 0)) ||
-				(context_instruction_i[12] && ((context_instruction_i[4:0] == 5'd31) ||
-				(context_instruction_i[10:6] == 5'd31)));
-		end
-		else begin
-			native_instruction_illegal_w = (context_instruction_i[30:28] != 3'd0) ||
-				!((context_instruction_i[2:0] == 3'd0) || (context_instruction_i[2:0] == 3'd1) ||
-				(context_instruction_i[2:0] == 3'd3) || (context_instruction_i[2:0] == 3'd4) ||
-				(ENABLE_DIAGONAL_OPS && ((context_instruction_i[2:0] == 3'd5) ||
-				(context_instruction_i[2:0] == 3'd6)))) ||
-				(context_instruction_i[31] && (context_instruction_i[2:0] != 3'd1)) ||
-				(context_instruction_i[27:15] != context_address_i);
-		end
+		native_instruction_illegal_w = (context_instruction_i[30:28] != 3'd0) ||
+			!((context_instruction_i[2:0] == 3'd0) || (context_instruction_i[2:0] == 3'd1) ||
+			(context_instruction_i[2:0] == 3'd3) || (context_instruction_i[2:0] == 3'd4) ||
+			(ENABLE_DIAGONAL_OPS && ((context_instruction_i[2:0] == 3'd5) ||
+			(context_instruction_i[2:0] == 3'd6)))) ||
+			(context_instruction_i[31] && (context_instruction_i[2:0] != 3'd1)) ||
+			(context_instruction_i[27:15] != context_address_i);
 	end
 
 	// Validate loop counts, intervals and the representable final absolute issue cycle.
@@ -270,8 +256,7 @@ module lpu_mem_macro_scheduler #(
 	always_comb begin
 		context_illegal_w = 1'b0;
 		context_fault_code_w = FAULT_NONE;
-		if((context_induction_target_i != (SXM_STREAM ? 2'd0 : MEM_ADDRESS_TARGET)) ||
-			(SXM_STREAM && ((context_inner_stride_i != 0) || (context_outer_stride_i != 0))))begin
+		if(context_induction_target_i != MEM_ADDRESS_TARGET)begin
 			context_illegal_w = 1'b1;
 			context_fault_code_w = FAULT_TARGET;
 		end

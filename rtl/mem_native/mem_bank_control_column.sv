@@ -26,6 +26,10 @@ module mem_bank_control_column #(
     output wire                         pipeline_busy_o
 );
 
+    localparam integer PHASE_BITS = $clog2(P_TILE_ROWS);
+    localparam [2:0] MEM_DIAGONAL_READ = 3'd5;
+    localparam [2:0] MEM_DIAGONAL_WRITE = 3'd6;
+
     wire [P_TILE_ROWS*32-1:0] leaf_cmd_raw;
     wire [P_TILE_ROWS-1:0] relay_busy;
     assign relay_busy[0] = 1'b0;
@@ -46,6 +50,13 @@ module mem_bank_control_column #(
     for (genvar hop = 1; hop < P_TILE_ROWS; hop = hop + 1) begin : gen_hop
         wire source_valid = leaf_cmd_valid_o[hop-1];
         wire [31:0] source_command = leaf_cmd_raw[(hop-1)*32 +: 32];
+        wire diagonal = source_command[2:0] == MEM_DIAGONAL_READ ||
+                        source_command[2:0] == MEM_DIAGONAL_WRITE;
+        // Row[next] = group_base + ((Row[here] - group_base + 1) mod T).
+        // The low row bits carry this command's phase. Advance once per hop, not per delay register.
+        wire [PHASE_BITS-1:0] phase_next = source_command[15+:PHASE_BITS] + 1'b1;
+        wire [31:0] hop_command = diagonal ?
+            {source_command[31:15+PHASE_BITS], phase_next, source_command[14:0]} : source_command;
         wire short_valid = source_valid && !source_command[30];
         wire long_valid = source_valid && source_command[30];
         reg delay1_valid_q, delay2_valid_q;
@@ -65,12 +76,12 @@ module mem_bank_control_column #(
                 // stages. Each slot is replaced by the next token or a bubble.
                 delay1_valid_q <= long_valid;
                 delay2_valid_q <= delay1_valid_q;
-                if (long_valid) delay1_command_q <= source_command;
+                if (long_valid) delay1_command_q <= hop_command;
                 if (delay1_valid_q) delay2_command_q <= delay1_command_q;
                 valid_q <= short_valid || delay2_valid_q;
                 // Preserve the short-path invalid payload convention; only
                 // valid_q enables execution. A long tail uses the same endpoint.
-                command_q <= delay2_valid_q ? delay2_command_q : source_command;
+                command_q <= delay2_valid_q ? delay2_command_q : (source_valid ? hop_command : source_command);
             end
         end
         assign leaf_cmd_valid_o[hop] = valid_q;

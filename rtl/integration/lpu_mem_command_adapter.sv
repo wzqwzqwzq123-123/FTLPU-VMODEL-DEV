@@ -21,7 +21,9 @@ module lpu_mem_command_adapter (
   logic instruction_legal;
   logic instruction_implemented;
 
-  lpu_mem_instruction_decode u_decode (
+  lpu_mem_instruction_decode #(
+    .ENABLE_DIAGONAL_OPS(1'b1)
+  ) u_decode (
     .instruction_i(issue_instruction_i),
     .opcode_o(opcode),
     .stream_o(stream),

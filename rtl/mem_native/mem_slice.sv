@@ -103,15 +103,24 @@ module mem_slice #(
             wire [2:0]  issue_opcode;
             wire        supported_opcode;
             wire        read_preserve_illegal;
+            wire        diagonal_opcode;
+            wire [15:0] diagonal_group_limit;
+            wire        diagonal_group_legal;
 
             assign issue_command = bank_issue_i[bank*32 +: 32];
             assign issue_opcode = issue_command[2:0];
             assign supported_opcode = (issue_opcode == 3'b000) ||
-                                      (issue_opcode == 3'b001);
+                                      (issue_opcode == 3'b001) || diagonal_opcode;
+            assign diagonal_opcode = (issue_opcode == 3'd5) || (issue_opcode == 3'd6);
+            // Row group [base, base+T) must fit before the command enters the bank pipeline.
+            assign diagonal_group_limit =
+                ({1'b0, issue_command[29:15]} & ~(16'(P_TILE_ROWS)-16'd1)) + 16'(P_TILE_ROWS);
+            assign diagonal_group_legal = !diagonal_opcode ||
+                ((diagonal_group_limit <= P_MEM_ACTIVE_ROWS) && (diagonal_group_limit <= P_MEM_BANK_DEPTH_ROWS));
             assign read_preserve_illegal =
-                (issue_opcode == 3'b000) && issue_command[31];
+                ((issue_opcode == 3'b000) || diagonal_opcode) && issue_command[31];
             assign issue_legal[bank] = supported_opcode &&
-                                       !read_preserve_illegal &&
+                                       !read_preserve_illegal && diagonal_group_legal &&
                                        (issue_command[14:9] == 6'b0) &&
                                        (issue_command[29:15] < P_MEM_BANK_DEPTH_ROWS) &&
                                        (issue_command[29:15] < P_MEM_ACTIVE_ROWS);
@@ -213,7 +222,7 @@ module mem_slice #(
         end
     end
 
-    // A legal normal Write consumes the current SR segment in the same cycle
+    // A legal Write or DiagonalWrite consumes the current SR segment in the same cycle
     // in which the MEM leaf samples it.  Deriving this candidate from the
     // existing current-command view keeps the SRF adapter combinational and
     // prevents the segment from taking another passive propagation hop.
@@ -237,7 +246,8 @@ module mem_slice #(
                         current_cmd_stream_idx[consume_entry*5 +: 5]*P_TILE_ROWS +
                         consume_tile;
                     if (current_cmd_valid[consume_entry] &&
-                        (current_cmd_opcode[consume_entry*3 +: 3] == 3'b001) &&
+                        ((current_cmd_opcode[consume_entry*3 +: 3] == 3'b001) ||
+                         (current_cmd_opcode[consume_entry*3 +: 3] == 3'd6)) &&
                         !current_cmd_preserve[consume_entry] &&
                         (current_cmd_row[consume_entry*15 +: 15] < P_MEM_BANK_DEPTH_ROWS) &&
                         (current_cmd_row[consume_entry*15 +: 15] < P_MEM_ACTIVE_ROWS) &&

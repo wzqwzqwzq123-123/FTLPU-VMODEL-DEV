@@ -143,14 +143,17 @@ module lpu_mem_subsystem #(
 
 	assign frontend_rst_ni = rst_ni && !program_reset_i;
 	assign frontends_ready_o = &frontend_ready;
+	logic native_execution_busy;
 	assign frontends_idle_o = (&frontend_idle) &&
-		((SXM_MEM_BANK_MASK == '0) || !(sxm_mem_execution_busy_i === 1'b1));
+		((SXM_MEM_BANK_MASK == '0) || (USE_NATIVE_MEM ? !native_execution_busy :
+		 !(sxm_mem_execution_busy_i === 1'b1)));
 	assign frontend_fault_o = (|frontend_fault) || (|mem_fault_o);
 	assign frontend_fault_code_o = (|mem_fault_o) ? 6'd3 :
 		((|frontend_fault) ? 6'd2 : 6'd0);
-	// A dedicated bank's scheduled instruction must never also reach the ordinary bank adapter.
+	// Native execution owns all enabled banks, including the banks that accept diagonal images.
+	// The legacy adapter still cannot consume those native-only instructions.
 	assign execution_issue_valid = local_frontend_enable_i ?
-		(local_issue_valid_o & ~SXM_MEM_BANK_MASK) : external_issue_valid_i;
+		(USE_NATIVE_MEM ? local_issue_valid_o : (local_issue_valid_o & ~SXM_MEM_BANK_MASK)) : external_issue_valid_i;
 	assign execution_issue_instruction = local_frontend_enable_i ?
 		local_issue_instruction_o : external_issue_instruction_i;
 	// The external issue interface is available only with local scheduling disabled.
@@ -288,12 +291,31 @@ module lpu_mem_subsystem #(
 				end
 			end
 
+			// Each handoff is local to this Queue; no stage is inserted between the siblings.
+			localparam bit STREAMING_IMAGE = SXM_MEM_BANK_MASK[queue_gen];
+			localparam integer MACRO_ACTIVE_CONTEXTS = ACTIVE_CONTEXTS;
+			logic fetch_word_valid, fetch_word_ready, fetch_word_last;
+			logic [95:0] fetch_word;
+			logic queue_configured, queue_prime_started, queue_fetch_complete, native_image;
+			logic imem_fault, macro_fault, macro_idle;
+			logic [5:0] imem_fault_code;
+			logic decoder_done, scheduler_prime_ready, active_window_full;
+			logic [$clog2(MACRO_ACTIVE_CONTEXTS+1)-1:0] active_count;
+
+			assign frontend_fault[queue_gen] = imem_fault || macro_fault;
+			assign frontend_fault_code[queue_gen*6+:6] = imem_fault ? imem_fault_code : (macro_fault ? 6'd5 : 6'd0);
+			// Preserve the ordinary MEM full-window bypass and the streaming image prime contract.
+			assign active_window_full = !STREAMING_IMAGE && !frontend_run && (active_count == MACRO_ACTIVE_CONTEXTS);
+			assign frontend_ready[queue_gen] = !queue_configured || (queue_prime_started && !frontend_fault[queue_gen] &&
+				(active_window_full || (scheduler_prime_ready && (STREAMING_IMAGE || (queue_fetch_complete && decoder_done)))));
+			assign frontend_idle[queue_gen] = !queue_configured || (macro_idle && queue_fetch_complete && (STREAMING_IMAGE || decoder_done));
+
 			lpu_mem_local_imem_frontend #(
 				.IMEM_DEPTH(IMEM_DEPTH),
-				.ACTIVE_CONTEXTS(ACTIVE_CONTEXTS),
-				.ENABLE_DIAGONAL_OPS(SXM_MEM_BANK_MASK[queue_gen])
-			) u_frontend (
-				.clk_i, .rst_ni, .program_reset_i, .clear_i(1'b0),
+				.TRACK_NATIVE_IMAGE(STREAMING_IMAGE)
+			) u_imem_frontend (
+				.clk_i,
+				.rst_ni(frontend_rst_ni),
 				.load_valid_i(write_fire_w[PROGRAM_PORT_INDEX] &&
 					(program_queue_id_w[PROGRAM_PORT_INDEX*PROGRAM_TARGET_INDEX_WIDTH+:
 					 PROGRAM_TARGET_INDEX_WIDTH] == queue_gen)),
@@ -305,18 +327,49 @@ module lpu_mem_subsystem #(
 				.prime_valid_i(prime_fire_w[PROGRAM_PORT_INDEX] &&
 					(program_queue_id_w[PROGRAM_PORT_INDEX*PROGRAM_TARGET_INDEX_WIDTH+:
 					 PROGRAM_TARGET_INDEX_WIDTH] == queue_gen)),
-				.prime_ready_o(prime_ready[queue_gen]), .run_i(frontend_run),
+				.prime_ready_o(prime_ready[queue_gen]),
+				.fetch_word_valid_o(fetch_word_valid),
+				.fetch_word_ready_i(fetch_word_ready),
+				.fetch_word_o(fetch_word),
+				.fetch_word_last_o(fetch_word_last),
+				.configured_o(queue_configured),
+				.prime_started_o(queue_prime_started),
+				.fetch_complete_o(queue_fetch_complete),
+				.native_image_o(native_image),
+				.fault_o(imem_fault),
+				.fault_code_o(imem_fault_code)
+			);
+
+			lpu_mem_macro_frontend #(
+				.ACTIVE_CONTEXTS(MACRO_ACTIVE_CONTEXTS),
+				.WORD_FIFO_DEPTH(4),
+				.CONTEXT_FIFO_DEPTH(4),
+				.ENABLE_DIAGONAL_OPS(SXM_MEM_BANK_MASK[queue_gen])
+			) u_macro_frontend (
+				.clk_i,
+				.rst_ni(frontend_rst_ni),
+				.run_i(frontend_run),
+				.prime_i(queue_prime_started && !frontend_run),
 				.schedule_cycle_i(frontend_schedule_cycle),
+				.native_image_i(native_image),
+				.fetch_word_valid_i(fetch_word_valid),
+				.fetch_word_ready_o(fetch_word_ready),
+				.fetch_word_i(fetch_word),
+				.fetch_word_last_i(fetch_word_last),
 				.mem_issue_valid_o(local_issue_valid_o[queue_gen]),
-				.mem_issue_ready_i(SXM_MEM_BANK_MASK[queue_gen] && local_frontend_enable_i ?
+				.mem_issue_ready_i(!USE_NATIVE_MEM && SXM_MEM_BANK_MASK[queue_gen] && local_frontend_enable_i ?
 					(sxm_mem_issue_ready_i[queue_gen] === 1'b1) : execution_issue_ready[queue_gen]),
 				.mem_issue_instruction_o(local_issue_instruction_o[
 					queue_gen*lpu_pkg::MEM_INSTRUCTION_WIDTH+:lpu_pkg::MEM_INSTRUCTION_WIDTH]),
 				.mem_issue_cycle_o(local_issue_cycle_o[queue_gen*32+:32]),
-				.configured_o(), .frontend_ready_o(frontend_ready[queue_gen]),
-				.frontend_idle_o(frontend_idle[queue_gen]),
-				.fault_o(frontend_fault[queue_gen]),
-				.fault_code_o(frontend_fault_code[queue_gen*6+:6])
+				.decoder_done_o(decoder_done),
+				.word_fifo_level_o(),
+				.context_fifo_level_o(),
+				.active_count_o(active_count),
+				.idle_o(macro_idle),
+				.prime_ready_o(scheduler_prime_ready),
+				.fault_o(macro_fault),
+				.fault_code_o()
 			);
 		end
 	endgenerate
@@ -363,10 +416,11 @@ module lpu_mem_subsystem #(
 				.mem_producer_boundary_o(), .srf_collision_o(srf_collision),
 				.srf_invalid_consume_o(), .mem_internal_collision_o(internal_collision),
 				.mem_bank_fault_valid_o(native_bank_fault), .mem_fault_valid_o(),
-				.mem_busy_o()
+				.mem_busy_o(native_execution_busy)
 			);
 		end
 		else begin : gen_legacy_execution
+			assign native_execution_busy = 1'b0;
 			logic [51:0] legacy_issue_valid;
 			logic [52*lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] legacy_issue_instruction;
 			logic [52*4-1:0] legacy_tile_fault;
@@ -406,3 +460,4 @@ module lpu_mem_subsystem #(
 		end
 	endgenerate
 endmodule
+

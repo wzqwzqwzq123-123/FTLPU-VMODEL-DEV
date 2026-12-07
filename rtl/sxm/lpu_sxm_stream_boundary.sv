@@ -1,7 +1,6 @@
-// Reference architecture: WongWangKit/FTLPU-VMODEL @ 666d4b6.
-// Native SXM selector: bit 5 = East, bits 4:0 = stream in that direction.
-// Capture reads this cycle's inputs. Unconsumed inputs advance one register;
-// Permute injects at the output of that register, on its scheduled cycle.
+// Capture the current transfer before passive propagation. MEM's registered
+// SRAM response accounts for the logical c2c_sxm input boundary on this path.
+// The transport selector uses bit 5 = East and bits 4:0 = stream in that direction.
 module lpu_sxm_stream_boundary #(
 	parameter integer T = 4,
 	PORTS = 16
@@ -40,9 +39,9 @@ module lpu_sxm_stream_boundary #(
 			wire [5:0] sel = read_sel_i[N*6+:6];
 			wire [4:0] s = sel[4:0];
 			assign read_valid_o[N] = run_i && (sel[5] ? east_valid_i[t*32+s] : west_valid_i[t*32+s]);
-			assign read_data_o[N*64+:64]=sel[5]?east_data_i[(t*32+s)*64+:64]:west_data_i[(t*32+s)*64+:64];
+			assign read_data_o[N*64+:64]=sel[5] ? east_data_i[(t*32+s)*64+:64] : west_data_i[(t*32+s)*64+:64];
 		end
-		// Suppress exactly the input streams consumed by CAP at this Tile.
+		// Suppress exactly the input streams consumed by Local T, FIFO T or Rotate at this Tile.
 		always_comb begin
 			east_consumed = '0;
 			west_consumed = '0;
@@ -73,7 +72,7 @@ module lpu_sxm_stream_boundary #(
 			ed <= east_data_i[t*2048+:2048];
 			wd <= west_data_i[t*2048+:2048];
 		end
-		// Merge scheduled ROW writes into the outgoing hop and report stream collisions.
+		// Merge scheduled T/P writes into the outgoing hop and report stream collisions.
 		always_comb begin
 			logic [31:0] e, w;
 			logic [2047:0] de, dw;

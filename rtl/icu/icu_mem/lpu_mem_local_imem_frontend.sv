@@ -1,19 +1,12 @@
 module lpu_mem_local_imem_frontend #(
 	parameter integer IMEM_DEPTH = 131072,
 	parameter integer ADDRESS_WIDTH = IMEM_DEPTH <= 1 ? 1 : $clog2(IMEM_DEPTH),
-	parameter integer ACTIVE_CONTEXTS = 4,
-	parameter integer WORD_FIFO_DEPTH = 4,
-	parameter integer CONTEXT_FIFO_DEPTH = 4,
-	// Keep disabled unless the issue sink implements DiagonalRead and DiagonalWrite.
-	parameter bit ENABLE_DIAGONAL_OPS = 1'b0,
-	parameter bit SXM_STREAM = 1'b0,
-	parameter bit SXM_ROTATE = 1'b0
+	// Track the container's native/Macro mode bit for streams that carry it.
+	parameter bit TRACK_NATIVE_IMAGE = 1'b0
 ) (
-	// Clock, reset and execution control.
+	// Clock and shared Queue-local reset.
 	input logic clk_i,
 	input logic rst_ni,
-	input logic program_reset_i,
-	input logic clear_i,
 
 	// Program WRITE input carries a local word address, data, strobes and image-last marker.
 	input  logic         load_valid_i,
@@ -27,20 +20,17 @@ module lpu_mem_local_imem_frontend #(
 	input  logic         prime_valid_i,
 	output logic         prime_ready_o,
 
-	// Runtime enable and the queue's current Schedule Cycle.
-	input logic run_i,
-	input logic [31:0] schedule_cycle_i,
+	// Fetched Word goes to the sibling Macro Frontend without another register.
+	output logic fetch_word_valid_o,
+	input logic fetch_word_ready_i,
+	output logic [95:0] fetch_word_o,
+	output logic fetch_word_last_o,
 
-	// Due native instruction, accepted by the execution side through valid/ready.
-	output logic mem_issue_valid_o,
-	input logic mem_issue_ready_i,
-	output logic [lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] mem_issue_instruction_o,
-	output logic [31:0] mem_issue_cycle_o,
-
-	// Image configuration, frontend readiness, drain and fault status.
+	// Committed image metadata and local load/storage/fetch status.
 	output logic configured_o,
-	output logic frontend_ready_o,
-	output logic frontend_idle_o,
+	output logic prime_started_o,
+	output logic fetch_complete_o,
+	output logic native_image_o,
 	output logic fault_o,
 	output logic [5:0] fault_code_o
 );
@@ -50,11 +40,8 @@ module lpu_mem_local_imem_frontend #(
 	localparam logic [5:0] FAULT_PRIME = 6'd2;
 	localparam logic [5:0] FAULT_IMEM = 6'd3;
 	localparam logic [5:0] FAULT_FETCH = 6'd4;
-	localparam logic [5:0] FAULT_FRONTEND = 6'd5;
 
-	logic frontend_rst_ni;
 	logic native_image_q;
-	localparam bit STREAMING_IMAGE = SXM_STREAM || ENABLE_DIAGONAL_OPS;
 	logic configured_q;
 	logic prime_started_q;
 	logic fetch_started_q;
@@ -83,22 +70,9 @@ module lpu_mem_local_imem_frontend #(
 	logic imem_fault;
 
 	logic fetch_start_ready;
-	logic fetch_word_valid;
-	logic fetch_word_ready;
-	logic [95:0] fetch_word;
-	logic fetch_word_last;
 	logic fetch_done;
 	logic fetch_fault;
 	logic [1:0] fetch_fault_code;
-
-	logic decoder_done;
-	logic scheduler_prime_ready;
-	logic [$clog2(ACTIVE_CONTEXTS+1)-1:0] active_count;
-	logic active_window_full;
-	logic macro_frontend_fault;
-	logic [4:0] macro_frontend_fault_code;
-	logic macro_frontend_idle;
-	logic frontend_pipeline_fault;
 
 	initial begin
 		if(IMEM_DEPTH > 131072)begin
@@ -106,34 +80,26 @@ module lpu_mem_local_imem_frontend #(
 		end
 	end
 
-	assign frontend_rst_ni = rst_ni && !program_reset_i && !clear_i;
 	assign configured_o = configured_q;
+	assign prime_started_o = prime_started_q;
+	assign fetch_complete_o = fetch_complete_q;
+	assign native_image_o = native_image_q;
 	assign load_ready_o = !prime_started_q && imem_load_ready && !fault_q;
 	// Handshake accepts a candidate 96-bit image word; only a legal, contiguous word reaches SRAM and updates metadata.
 	assign load_fire = load_valid_i && load_ready_o;
 	assign load_record_illegal_w = load_fire && ((load_strb_i != 4'b0111) ||
 		(load_imem_address_i >= IMEM_DEPTH) || load_last_seen_q ||
 		(configured_q && ((load_imem_address_i != next_load_address_q) ||
-		(STREAMING_IMAGE && (load_data_i[96] != native_image_q)))));
+		(TRACK_NATIVE_IMAGE && (load_data_i[96] != native_image_q)))));
 
 	assign prime_ready_o = !prime_started_q && imem_idle && !fault_q;
 	// PRIME acceptance is checked separately from image completeness; only a configured nonempty image with a last word starts fetch.
 	assign prime_fire = prime_valid_i && prime_ready_o;
 	assign prime_request_illegal_w = prime_fire && (!configured_q || !load_last_seen_q ||
 		(load_word_count_q == '0));
-	assign frontend_pipeline_fault = fault_q || imem_fault || fetch_fault || macro_frontend_fault;
-	// Ordinary MEM may start when all active slots are occupied. Queued
-	// contexts then wait for the scheduler's registered retirement credit.
-	assign active_window_full = !STREAMING_IMAGE && !run_i && (active_count == ACTIVE_CONTEXTS);
-	assign frontend_ready_o = !configured_q || (prime_started_q && !frontend_pipeline_fault &&
-		(active_window_full || (scheduler_prime_ready && (STREAMING_IMAGE || (fetch_complete_q && decoder_done)))));
-	assign frontend_idle_o = !configured_q || (macro_frontend_idle && fetch_complete_q && (STREAMING_IMAGE || decoder_done));
-
-	assign fault_o = frontend_pipeline_fault;
+	assign fault_o = fault_q || imem_fault || fetch_fault;
 	assign fault_code_o = fault_q ? fault_code_q :
-		(imem_fault ? FAULT_IMEM :
-		(fetch_fault ? {4'd0, fetch_fault_code} + FAULT_FETCH :
-		(macro_frontend_fault ? FAULT_FRONTEND : FAULT_NONE)));
+		(imem_fault ? FAULT_IMEM : (fetch_fault ? {4'd0, fetch_fault_code} + FAULT_FETCH : FAULT_NONE));
 
 	lpu_mem_local_imem #(
 		.WORD_WIDTH(96),
@@ -141,7 +107,7 @@ module lpu_mem_local_imem_frontend #(
 		.ADDRESS_WIDTH(ADDRESS_WIDTH)
 	) u_imem (
 		.clk_i,
-		.rst_ni(frontend_rst_ni),
+		.rst_ni,
 		.load_mode_i(!prime_started_q),
 		.load_valid_i(load_valid_i && load_ready_o && !load_record_illegal_w),
 		.load_ready_o(imem_load_ready),
@@ -166,7 +132,7 @@ module lpu_mem_local_imem_frontend #(
 		.WORD_WIDTH(96)
 	) u_fetch (
 		.clk_i,
-		.rst_ni(frontend_rst_ni),
+		.rst_ni,
 		.start_valid_i(prime_started_q && !fetch_started_q),
 		.start_ready_o(fetch_start_ready),
 		.start_base_address_i(load_base_q),
@@ -179,51 +145,19 @@ module lpu_mem_local_imem_frontend #(
 		.imem_read_rsp_ready_o(imem_read_rsp_ready),
 		.imem_read_rsp_data_i(imem_read_rsp_data),
 		.imem_read_rsp_last_i(imem_read_rsp_last),
-		.word_valid_o(fetch_word_valid),
-		.word_ready_i(fetch_word_ready),
-		.word_o(fetch_word),
-		.word_last_o(fetch_word_last),
+		.word_valid_o(fetch_word_valid_o),
+		.word_ready_i(fetch_word_ready_i),
+		.word_o(fetch_word_o),
+		.word_last_o(fetch_word_last_o),
 		.busy_o(),
 		.done_o(fetch_done),
 		.fault_o(fetch_fault),
 		.fault_code_o(fetch_fault_code)
 	);
 
-	lpu_mem_macro_frontend #(
-		.ACTIVE_CONTEXTS(ACTIVE_CONTEXTS),
-		.WORD_FIFO_DEPTH(WORD_FIFO_DEPTH),
-		.CONTEXT_FIFO_DEPTH(CONTEXT_FIFO_DEPTH),
-		.ENABLE_DIAGONAL_OPS(ENABLE_DIAGONAL_OPS),
-		.SXM_STREAM(SXM_STREAM),
-		.SXM_ROTATE(SXM_ROTATE)
-	) u_macro_frontend (
-		.clk_i,
-		.rst_ni(frontend_rst_ni),
-		.run_i,
-		.prime_i(prime_started_q && !run_i),
-		.schedule_cycle_i,
-		.native_image_i(native_image_q),
-		.fetch_word_valid_i(fetch_word_valid),
-		.fetch_word_ready_o(fetch_word_ready),
-		.fetch_word_i(fetch_word),
-		.fetch_word_last_i(fetch_word_last),
-		.mem_issue_valid_o,
-		.mem_issue_ready_i,
-		.mem_issue_instruction_o,
-		.mem_issue_cycle_o,
-		.decoder_done_o(decoder_done),
-		.word_fifo_level_o(),
-		.context_fifo_level_o(),
-		.active_count_o(active_count),
-		.idle_o(macro_frontend_idle),
-		.prime_ready_o(scheduler_prime_ready),
-		.fault_o(macro_frontend_fault),
-		.fault_code_o(macro_frontend_fault_code)
-	);
-
 	// The descriptor is local to this Frontend; only contiguous committed words are visible.
-	always_ff @(posedge clk_i or negedge frontend_rst_ni) begin
-		if(!frontend_rst_ni)begin
+	always_ff @(posedge clk_i or negedge rst_ni) begin
+		if(!rst_ni)begin
 			configured_q <= 1'b0;
 			native_image_q <= 1'b0;
 			load_last_seen_q <= 1'b0;
@@ -238,7 +172,7 @@ module lpu_mem_local_imem_frontend #(
 			if(load_fire && !load_record_illegal_w)begin
 				if(!configured_q)begin
 					configured_q <= 1'b1;
-					native_image_q <= STREAMING_IMAGE && load_data_i[96];
+					native_image_q <= TRACK_NATIVE_IMAGE && load_data_i[96];
 					load_base_q <= load_imem_address_i[ADDRESS_WIDTH-1:0];
 				end
 				next_load_address_q <= {1'b0, load_imem_address_i[ADDRESS_WIDTH-1:0]} + 1'b1;
@@ -260,8 +194,8 @@ module lpu_mem_local_imem_frontend #(
 	end
 
 	// Local load and PRIME protocol violations remain sticky until the Frontend is reset.
-	always_ff @(posedge clk_i or negedge frontend_rst_ni) begin
-		if(!frontend_rst_ni)begin
+	always_ff @(posedge clk_i or negedge rst_ni) begin
+		if(!rst_ni)begin
 			fault_q <= 1'b0;
 			fault_code_q <= FAULT_NONE;
 		end

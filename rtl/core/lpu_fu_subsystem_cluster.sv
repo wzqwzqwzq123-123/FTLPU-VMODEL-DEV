@@ -505,6 +505,13 @@ module lpu_fu_subsystem_cluster #(
 				.conflict_o(mem_stream_conflict)
 			);
 
+			logic sxm_execution_busy, sxm_execution_fault, sxm_exec_rst_ni;
+			logic [1:0] sxm_issue_ready;
+			logic [4*4*6-1:0] sxm_read_selector, sxm_write_selector;
+			logic [4*4-1:0] sxm_read_valid, sxm_consume, sxm_write_valid;
+			logic [4*4*64-1:0] sxm_read_data, sxm_write_data;
+
+			assign sxm_exec_rst_ni = rst_ni && !program_reset_i;
 			// This Hemisphere's tail Relay loads the independent CModel T/P queues.
 			lpu_sxm_tp_program_frontend #(.IMEM_DEPTH(SXM_IMEM_DEPTH)) u_sxm_tp_frontend (
 				.clk_i, .rst_ni, .program_reset_i,
@@ -521,27 +528,60 @@ module lpu_fu_subsystem_cluster #(
 				.frontend_ready_o(sxm_frontends_ready[HEMISPHERE_INDEX]),
 				.frontend_idle_o(sxm_frontends_idle[HEMISPHERE_INDEX]),
 				.issue_valid_o(sxm_tp_issue_valid_o[HEMISPHERE_INDEX*2+:2]),
-				.issue_ready_i({sxm_tp_issue_ready_i[HEMISPHERE_INDEX*2+1] === 1'b1,
-					sxm_tp_issue_ready_i[HEMISPHERE_INDEX*2] === 1'b1}),
+				.issue_ready_i(sxm_issue_ready),
 				.issue_operand_o(sxm_tp_issue_operand_o[HEMISPHERE_INDEX*30+:30]),
 				.issue_fifo_transpose_o(sxm_tp_issue_fifo_transpose_o[HEMISPHERE_INDEX*2+:2]),
 				.issue_cycle_o(sxm_tp_issue_cycle_o[HEMISPHERE_INDEX*64+:64]),
-				.execution_busy_i(sxm_tp_execution_busy_i[HEMISPHERE_INDEX] === 1'b1),
+				.execution_busy_i(sxm_execution_busy),
 				.fault_o(sxm_fault)
 			);
 
-			// Keep the existing one-cycle SRF transport hop. T/P execution is a separate consumer.
-			lpu_sxm_stream_boundary #(.T(4), .PORTS(1)) u_sxm_transport (
-				.clk_i, .rst_ni, .run_i(execution_run),
-				.east_valid_i(mem_east_valid), .east_data_i(mem_east_data),
-				.east_valid_o(sxm_east_valid), .east_data_o(sxm_east_data),
-				.west_valid_i(mxm_west_valid), .west_data_i(mxm_west_data),
-				.west_valid_o(sxm_west_valid), .west_data_o(sxm_west_data),
-				.read_sel_i('0), .write_sel_i('0), .read_valid_o(), .read_data_o(),
-				.consume_i('0), .write_valid_i('0), .write_data_i('0),
+			// CModel's T and P compete for actual SR stream resources, not for one issue slot.
+			lpu_sxm_stream_execution u_sxm_execute (
+				.clk_i,
+				.rst_ni(sxm_exec_rst_ni),
+				.run_i(execution_run),
+				.issue_valid_i(sxm_tp_issue_valid_o[HEMISPHERE_INDEX*2+:2]),
+				.issue_ready_o(sxm_issue_ready),
+				.issue_operand_i(sxm_tp_issue_operand_o[HEMISPHERE_INDEX*30+:30]),
+				.issue_fifo_transpose_i(sxm_tp_issue_fifo_transpose_o[HEMISPHERE_INDEX*2+:2]),
+				.read_selector_o(sxm_read_selector),
+				.read_valid_i(sxm_read_valid),
+				.read_data_i(sxm_read_data),
+				.consume_o(sxm_consume),
+				.write_selector_o(sxm_write_selector),
+				.write_valid_o(sxm_write_valid),
+				.write_data_o(sxm_write_data),
+				.busy_o(sxm_execution_busy),
+				.fault_o(sxm_execution_fault)
+			);
+
+			// Capture consumes current input. A result commits at this existing SRF boundary.
+			lpu_sxm_stream_boundary #(
+				.T(4),
+				.PORTS(4)
+			) u_sxm_transport (
+				.clk_i,
+				.rst_ni(sxm_exec_rst_ni),
+				.run_i(execution_run),
+				.east_valid_i(mem_east_valid),
+				.east_data_i(mem_east_data),
+				.east_valid_o(sxm_east_valid),
+				.east_data_o(sxm_east_data),
+				.west_valid_i(mxm_west_valid),
+				.west_data_i(mxm_west_data),
+				.west_valid_o(sxm_west_valid),
+				.west_data_o(sxm_west_data),
+				.read_sel_i(sxm_read_selector),
+				.write_sel_i(sxm_write_selector),
+				.read_valid_o(sxm_read_valid),
+				.read_data_o(sxm_read_data),
+				.consume_i(sxm_consume),
+				.write_valid_i(sxm_write_valid),
+				.write_data_i(sxm_write_data),
 				.conflict_o(sxm_stream_conflict)
 			);
-			assign sxm_frontend_fault[HEMISPHERE_INDEX] = sxm_fault;
+			assign sxm_frontend_fault[HEMISPHERE_INDEX] = sxm_fault || sxm_execution_fault || sxm_stream_conflict;
 			for(genvar local_mxm_gen = 0; local_mxm_gen < 2; local_mxm_gen = local_mxm_gen + 1)begin : gen_mxm
 				localparam integer MXM_INDEX = HEMISPHERE_INDEX*2 + local_mxm_gen;
 				lpu_mxm_subsystem #(
@@ -761,7 +801,7 @@ module lpu_fu_subsystem_cluster #(
 			assign mem_west_edge_data_o[HEMISPHERE_INDEX*4*32*64+:4*32*64] = mem_west_data;
 			assign mem_to_vxm_west_valid[HEMISPHERE_INDEX*4*32+:4*32] = mem_west_valid;
 			assign mem_to_vxm_west_data[HEMISPHERE_INDEX*4*32*64+:4*32*64] = mem_west_data;
-			assign sxm_fault_o[HEMISPHERE_INDEX] = sxm_fault;
+			assign sxm_fault_o[HEMISPHERE_INDEX] = sxm_frontend_fault[HEMISPHERE_INDEX];
 			assign mxm_fault_o[HEMISPHERE_INDEX] = mxm_fault;
 			assign stream_conflict_o[HEMISPHERE_INDEX] = mem_stream_conflict |
 				sxm_stream_conflict | mxm_stream_conflict | vxm_stream_conflict;
@@ -798,3 +838,4 @@ module lpu_fu_subsystem_cluster #(
 		.conflict_o(vxm_stream_conflict)
 	);
 endmodule
+

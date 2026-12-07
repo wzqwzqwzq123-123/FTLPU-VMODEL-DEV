@@ -1,4 +1,6 @@
-module lpu_mem_instruction_decode (
+module lpu_mem_instruction_decode #(
+  parameter bit ENABLE_DIAGONAL_OPS = 1'b0
+) (
   input  logic [lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] instruction_i,
   output logic [2:0]  opcode_o,
   output logic [5:0]  stream_o,
@@ -24,6 +26,10 @@ module lpu_mem_instruction_decode (
         implemented_o = 1'b1;
       end
       lpu_pkg::MEM_WRITE: implemented_o = 1'b1;
+      3'd5, 3'd6: begin
+        legal_o = legal_o && !instruction_i[31] && ENABLE_DIAGONAL_OPS;
+        implemented_o = ENABLE_DIAGONAL_OPS;
+      end
       lpu_pkg::MEM_GATHER,
       lpu_pkg::MEM_SCATTER: implemented_o = 1'b0;
       default: legal_o = 1'b0;

@@ -2,9 +2,7 @@ module lpu_mem_macro_frontend #(
 	parameter integer ACTIVE_CONTEXTS = 4,
 	parameter integer WORD_FIFO_DEPTH = 4,
 	parameter integer CONTEXT_FIFO_DEPTH = 4,
-	parameter bit ENABLE_DIAGONAL_OPS = 1'b0,
-	parameter bit SXM_STREAM = 1'b0,
-	parameter bit SXM_ROTATE = 1'b0
+	parameter bit ENABLE_DIAGONAL_OPS = 1'b0
 ) (
 	// Clock, reset and execution control.
 	input logic clk_i,
@@ -70,7 +68,7 @@ module lpu_mem_macro_frontend #(
 	logic [12:0] macro_address;
 	logic [3:0] macro_fault_code;
 	logic use_native_w;
-	localparam bit STREAMING_IMAGE = SXM_STREAM || ENABLE_DIAGONAL_OPS;
+	localparam bit STREAMING_IMAGE = ENABLE_DIAGONAL_OPS;
 	logic [3:0] decoder_fault_code;
 
 	logic [CONTEXT_WIDTH-1:0] context_fifo_input_data;
@@ -93,9 +91,12 @@ module lpu_mem_macro_frontend #(
 	logic scheduler_fault;
 	logic [3:0] scheduler_fault_code;
 
-	// A full Context FIFO is the startup window for a streaming SXM image.
+	// PRIME can start a filled lookahead window, or a decoded image with
+	// all active slots occupied and the remaining Contexts already buffered.
 	assign prime_ready_o = (scheduler_prime_ready && (!STREAMING_IMAGE || decoder_done_o)) ||
-		(STREAMING_IMAGE && prime_i && !run_i && !fault_o && (context_fifo_level_o == CONTEXT_FIFO_DEPTH));
+		(STREAMING_IMAGE && prime_i && !run_i && !fault_o &&
+		 ((context_fifo_level_o == CONTEXT_FIFO_DEPTH) ||
+		  (decoder_done_o && (active_count_o == ACTIVE_CONTEXTS))));
 
 	assign fault_o = decoder_fault || scheduler_fault;
 	assign fault_code_o = decoder_fault ? {1'b0, decoder_fault_code} : {1'b1, scheduler_fault_code};
@@ -139,10 +140,7 @@ module lpu_mem_macro_frontend #(
 
 	generate
 		if(STREAMING_IMAGE)begin : gen_native_decoder
-			lpu_icu_native_instruction_decoder #(
-				.ROTATE(SXM_ROTATE),
-				.MEM_DIAGONAL(ENABLE_DIAGONAL_OPS)
-			) u_native_decoder (
+			lpu_mem_native_instruction_decoder u_native_decoder (
 				.clk_i,
 				.rst_ni,
 				.word_valid_i(word_fifo_valid && use_native_w),
@@ -168,9 +166,7 @@ module lpu_mem_macro_frontend #(
 	endgenerate
 
 	lpu_mem_macro_decoder #(
-		.ENABLE_DIAGONAL_OPS(ENABLE_DIAGONAL_OPS),
-		.SXM_STREAM(SXM_STREAM),
-		.SXM_ROTATE(SXM_ROTATE)
+		.ENABLE_DIAGONAL_OPS(ENABLE_DIAGONAL_OPS)
 	) u_decoder (
 		.clk_i,
 		.rst_ni,
@@ -222,9 +218,7 @@ module lpu_mem_macro_frontend #(
 	// The Scheduler owns the final absolute Issue Cycle and drives MEM directly.
 	lpu_mem_macro_scheduler #(
 		.ACTIVE_CONTEXTS(ACTIVE_CONTEXTS),
-		.ENABLE_DIAGONAL_OPS(ENABLE_DIAGONAL_OPS),
-		.SXM_STREAM(SXM_STREAM),
-		.SXM_ROTATE(SXM_ROTATE)
+		.ENABLE_DIAGONAL_OPS(ENABLE_DIAGONAL_OPS)
 	) u_scheduler (
 		.clk_i,
 		.rst_ni,
