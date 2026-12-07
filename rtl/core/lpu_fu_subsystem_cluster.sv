@@ -15,7 +15,9 @@ module lpu_fu_subsystem_cluster #(
 	parameter integer QCTL_TOTAL_CAPACITY = 512,
 	parameter integer QCTL_QUEUE_ENTRY_LIMIT = 16,
 	parameter integer QCTL_REGION_DEPTH = 64,
-	parameter integer QCTL_RELAY_BUFFER_DEPTH = 2
+	parameter integer QCTL_RELAY_BUFFER_DEPTH = 2,
+	parameter bit ENABLE_DATA_DMA = 1'b0,
+	parameter integer DATA_DMA_MEM_QUEUE_DEPTH = 2
 ) (
 	input logic clk_i,
 	input logic rst_ni,
@@ -172,7 +174,21 @@ module lpu_fu_subsystem_cluster #(
 	input logic [1:0] sxm_tp_execution_busy_i,
 	output logic [1:0] sxm_fault_o,
 	output logic vxm_fault_o,
-	output logic [1:0] stream_conflict_o
+	output logic [1:0] stream_conflict_o,
+
+	// Shared Data DMA request, routed to one hemisphere by the physical ID.
+	input logic dma_reservation_i,
+	input logic dma_mem_valid_i,
+	output logic dma_mem_ready_o,
+	input logic dma_mem_write_i,
+	input logic dma_mem_hemisphere_i,
+	input logic [6:0] dma_mem_bank_i,
+	input logic [4:0] dma_mem_stream_i,
+	input logic [14:0] dma_mem_row_i,
+	input logic [255:0] dma_mem_data_i,
+	output logic dma_mem_response_valid_o,
+	output logic dma_mem_response_error_o,
+	output logic [255:0] dma_mem_response_data_o
 );
 	import lpu_program_load_pkg::*;
 
@@ -245,7 +261,18 @@ module lpu_fu_subsystem_cluster #(
 	assign all_frontends_ready_o = (&mem_frontends_ready) && (&mxm_frontends_ready) && (&sxm_frontends_ready) && vxm_frontend_ready &&
 		(!ENABLE_QCTL || qctl_all_primed) && !frontend_fault_o;
 	assign all_frontends_idle_o = (&mem_frontends_idle) && (&mxm_frontends_idle) && (&sxm_frontends_idle) && vxm_frontend_idle;
-	assign program_start_ready_o = all_frontends_ready_o && !started_q;
+	logic [1:0] dma_mem_ready_by_hemisphere, dma_mem_response_by_hemisphere;
+	logic [1:0] dma_mem_error_by_hemisphere, dma_mem_pending_by_hemisphere;
+	logic [255:0] dma_mem_data_by_hemisphere [2];
+
+	assign dma_mem_ready_o = ENABLE_DATA_DMA && dma_mem_ready_by_hemisphere[dma_mem_hemisphere_i];
+	assign dma_mem_response_valid_o = |dma_mem_response_by_hemisphere;
+	assign dma_mem_response_error_o = dma_mem_response_by_hemisphere[0] ?
+		dma_mem_error_by_hemisphere[0] : dma_mem_error_by_hemisphere[1];
+	assign dma_mem_response_data_o = dma_mem_response_by_hemisphere[0] ?
+		dma_mem_data_by_hemisphere[0] : dma_mem_data_by_hemisphere[1];
+	assign program_start_ready_o = all_frontends_ready_o && !started_q &&
+		(!ENABLE_DATA_DMA || (!dma_reservation_i && !(|dma_mem_pending_by_hemisphere)));
 	assign frontend_fault_o = (|mem_frontend_fault) || (|mxm_frontend_fault) || (|sxm_frontend_fault) || vxm_fault_o ||
 		(ENABLE_QCTL && qctl_fault_o);
 	assign frontend_fault_code_o = ((|mem_frontend_fault) || (|mxm_frontend_fault) || (|sxm_frontend_fault) || vxm_fault_o) ?
@@ -396,10 +423,23 @@ module lpu_fu_subsystem_cluster #(
 				// The cluster connects the explicit SXM and MXM boundaries after
 				// MEM, so native MEM owns only boundaries 0..13 here.
 				.NATIVE_SRF_COLUMNS(lpu_pkg::MEM_BOUNDARY_COLUMN + 1),
-				.QCTL_QUEUE_ENTRY_LIMIT(QCTL_QUEUE_ENTRY_LIMIT)
+				.QCTL_QUEUE_ENTRY_LIMIT(QCTL_QUEUE_ENTRY_LIMIT),
+				.ENABLE_DATA_DMA(ENABLE_DATA_DMA),
+				.DATA_DMA_MEM_QUEUE_DEPTH(DATA_DMA_MEM_QUEUE_DEPTH)
 			) u_mem_subsystem (
 				.clk_i, .rst_ni, .program_reset_i, .local_frontend_enable_i(1'b1),
 				.run_i(execution_run), .schedule_cycle_i(schedule_cycle_q),
+				.dma_mem_valid_i(ENABLE_DATA_DMA && dma_mem_valid_i && (dma_mem_hemisphere_i == HEMISPHERE_INDEX)),
+				.dma_mem_ready_o(dma_mem_ready_by_hemisphere[HEMISPHERE_INDEX]),
+				.dma_mem_write_i,
+				.dma_mem_bank_i,
+				.dma_mem_stream_i,
+				.dma_mem_row_i,
+				.dma_mem_data_i,
+				.dma_mem_response_valid_o(dma_mem_response_by_hemisphere[HEMISPHERE_INDEX]),
+				.dma_mem_response_error_o(dma_mem_error_by_hemisphere[HEMISPHERE_INDEX]),
+				.dma_mem_response_data_o(dma_mem_data_by_hemisphere[HEMISPHERE_INDEX]),
+				.dma_mem_pending_o(dma_mem_pending_by_hemisphere[HEMISPHERE_INDEX]),
 				.qctl_configure_valid_i(qctl_configure_valid[
 					HEMISPHERE_INDEX*lpu_pkg::MEM_BANKS_PER_HEMISPHERE+:lpu_pkg::MEM_BANKS_PER_HEMISPHERE]),
 				.qctl_configure_count_i(qctl_configure_count[
@@ -838,4 +878,5 @@ module lpu_fu_subsystem_cluster #(
 		.conflict_o(vxm_stream_conflict)
 	);
 endmodule
+
 

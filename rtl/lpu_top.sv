@@ -14,7 +14,10 @@ module lpu_top #(
 	parameter integer PROGRAM_ACTIVE_CONTEXTS = 4,
 	parameter bit ENABLE_QCTL = 1'b0,
 	parameter integer QCTL_QUEUE_COUNT = 228,
-	parameter integer PROGRAM_COMMAND_ADDRESS_WIDTH = PROGRAM_COMMAND_DEPTH <= 1 ? 1 : $clog2(PROGRAM_COMMAND_DEPTH)
+	parameter integer PROGRAM_COMMAND_ADDRESS_WIDTH = PROGRAM_COMMAND_DEPTH <= 1 ? 1 : $clog2(PROGRAM_COMMAND_DEPTH),
+	parameter bit ENABLE_DATA_DMA = 1'b0,
+	parameter integer DATA_DMA_DESCRIPTOR_DEPTH = 4,
+	parameter integer DATA_DMA_MEM_QUEUE_DEPTH = 2
 ) (
 	input logic clk_i,
 	input logic rst_ni,
@@ -144,7 +147,61 @@ module lpu_top #(
 	output logic [1:0] sxm_fault_o,
 	output logic vxm_fault_o,
 	output logic [1:0] stream_conflict_o,
-	output logic [63:0] cycle_o
+	output logic [63:0] cycle_o,
+
+	// Data DMA descriptors and exclusive launch window, independent of Program Load.
+	input logic dma_window_i,
+	input logic dma_desc_valid_i,
+	output logic dma_desc_ready_o,
+	input logic dma_desc_store_i,
+	input logic dma_desc_hemisphere_i,
+	input logic [6:0] dma_desc_bank_i,
+	input logic [2:0] dma_desc_lane_i,
+	input logic [14:0] dma_desc_row_i,
+	input logic [63:0] dma_desc_address_i,
+	input logic [31:0] dma_desc_count_i,
+	input logic [31:0] dma_desc_stride_i,
+	input logic [31:0] dma_desc_tag_i,
+	input logic dma_desc_indexed_i,
+	input logic [63:0] dma_desc_index_address_i,
+	input logic [31:0] dma_desc_index_limit_i,
+	output logic dma_busy_o,
+	output logic dma_isolated_o,
+	output logic dma_result_valid_o,
+	input logic dma_result_ready_i,
+	output logic dma_result_error_o,
+	output logic [31:0] dma_result_tag_o,
+
+	// Dedicated 256-bit data DDR AXI manager.
+	output logic [63:0] data_axi_araddr_o,
+	output logic [7:0] data_axi_arid_o,
+	output logic [7:0] data_axi_arlen_o,
+	output logic [2:0] data_axi_arsize_o,
+	output logic [1:0] data_axi_arburst_o,
+	output logic data_axi_arvalid_o,
+	input logic data_axi_arready_i,
+	input logic [255:0] data_axi_rdata_i,
+	input logic [7:0] data_axi_rid_i,
+	input logic [1:0] data_axi_rresp_i,
+	input logic data_axi_rlast_i,
+	input logic data_axi_rvalid_i,
+	output logic data_axi_rready_o,
+	output logic [63:0] data_axi_awaddr_o,
+	output logic [7:0] data_axi_awid_o,
+	output logic [7:0] data_axi_awlen_o,
+	output logic [2:0] data_axi_awsize_o,
+	output logic [1:0] data_axi_awburst_o,
+	output logic data_axi_awvalid_o,
+	input logic data_axi_awready_i,
+	output logic [255:0] data_axi_wdata_o,
+	output logic [31:0] data_axi_wstrb_o,
+	output logic data_axi_wvalid_o,
+	output logic data_axi_wlast_o,
+	input logic data_axi_wready_i,
+	input logic [7:0] data_axi_bid_i,
+	input logic [1:0] data_axi_bresp_i,
+	input logic data_axi_bvalid_i,
+	output logic data_axi_bready_o
 );
 	localparam integer MEM_BANK_COUNT = lpu_pkg::MEM_BANK_COUNT;
 	localparam integer PROGRAM_RELAY_PORT_COUNT = lpu_program_load_pkg::PROGRAM_RELAY_PORT_COUNT;
@@ -315,6 +372,130 @@ module lpu_top #(
 		.fault_code_o(load_distribute_fault_code)
 	);
 
+	logic dma_mem_valid;
+	logic dma_mem_ready;
+	logic dma_mem_write;
+	logic dma_mem_hemisphere;
+	logic [6:0] dma_mem_bank;
+	logic [4:0] dma_mem_stream;
+	logic [14:0] dma_mem_row;
+	logic [255:0] dma_mem_data;
+	logic dma_mem_response_valid;
+	logic dma_mem_response_error;
+	logic [255:0] dma_mem_response_data;
+	logic dma_reservation;
+
+	// DMA may queue work during a program, but descriptors launch only in
+	// an exclusive window. An active descriptor holds off a new START.
+	generate
+		if(ENABLE_DATA_DMA && USE_NATIVE_MEM)begin : gen_data_dma
+			lpu_data_dma_subsystem #(
+				.ROWS(MEM_DEPTH_ROWS),
+				.BANKS(2*ACTIVE_MEM_COLUMNS),
+				.DESCRIPTOR_DEPTH(DATA_DMA_DESCRIPTOR_DEPTH)
+			) u_data_dma (
+				.clk_i,
+				.rst_ni,
+				.dma_window_i(dma_window_i && !fu_cluster_started && !fu_cluster_program_start && !program_reset_i),
+				.dma_desc_valid_i,
+				.dma_desc_ready_o,
+				.dma_desc_store_i,
+				.dma_desc_hemisphere_i,
+				.dma_desc_bank_i,
+				.dma_desc_lane_i,
+				.dma_desc_row_i,
+				.dma_desc_address_i,
+				.dma_desc_count_i,
+				.dma_desc_stride_i,
+				.dma_desc_tag_i,
+				.dma_desc_indexed_i,
+				.dma_desc_index_address_i,
+				.dma_desc_index_limit_i,
+				.dma_busy_o,
+				.dma_isolated_o,
+				.dma_result_valid_o,
+				.dma_result_ready_i,
+				.dma_result_error_o,
+				.dma_result_tag_o,
+				.data_axi_araddr_o,
+				.data_axi_arid_o,
+				.data_axi_arlen_o,
+				.data_axi_arsize_o,
+				.data_axi_arburst_o,
+				.data_axi_arvalid_o,
+				.data_axi_arready_i,
+				.data_axi_rdata_i,
+				.data_axi_rid_i,
+				.data_axi_rresp_i,
+				.data_axi_rlast_i,
+				.data_axi_rvalid_i,
+				.data_axi_rready_o,
+				.data_axi_awaddr_o,
+				.data_axi_awid_o,
+				.data_axi_awlen_o,
+				.data_axi_awsize_o,
+				.data_axi_awburst_o,
+				.data_axi_awvalid_o,
+				.data_axi_awready_i,
+				.data_axi_wdata_o,
+				.data_axi_wstrb_o,
+				.data_axi_wvalid_o,
+				.data_axi_wlast_o,
+				.data_axi_wready_i,
+				.data_axi_bid_i,
+				.data_axi_bresp_i,
+				.data_axi_bvalid_i,
+				.data_axi_bready_o,
+				.dma_reservation_o(dma_reservation),
+				.dma_mem_valid_o(dma_mem_valid),
+				.dma_mem_ready_i(dma_mem_ready),
+				.dma_mem_write_o(dma_mem_write),
+				.dma_mem_hemisphere_o(dma_mem_hemisphere),
+				.dma_mem_bank_o(dma_mem_bank),
+				.dma_mem_stream_o(dma_mem_stream),
+				.dma_mem_row_o(dma_mem_row),
+				.dma_mem_data_o(dma_mem_data),
+				.dma_mem_response_valid_i(dma_mem_response_valid),
+				.dma_mem_response_error_i(dma_mem_response_error),
+				.dma_mem_response_data_i(dma_mem_response_data)
+			);
+		end
+		else begin : gen_no_data_dma
+			assign dma_desc_ready_o = '0;
+			assign dma_busy_o = '0;
+			assign dma_isolated_o = '0;
+			assign dma_result_valid_o = '0;
+			assign dma_result_error_o = '0;
+			assign dma_result_tag_o = '0;
+			assign data_axi_araddr_o = '0;
+			assign data_axi_arid_o = '0;
+			assign data_axi_arlen_o = '0;
+			assign data_axi_arsize_o = '0;
+			assign data_axi_arburst_o = '0;
+			assign data_axi_arvalid_o = '0;
+			assign data_axi_rready_o = '0;
+			assign data_axi_awaddr_o = '0;
+			assign data_axi_awid_o = '0;
+			assign data_axi_awlen_o = '0;
+			assign data_axi_awsize_o = '0;
+			assign data_axi_awburst_o = '0;
+			assign data_axi_awvalid_o = '0;
+			assign data_axi_wdata_o = '0;
+			assign data_axi_wstrb_o = '0;
+			assign data_axi_wvalid_o = '0;
+			assign data_axi_wlast_o = '0;
+			assign data_axi_bready_o = '0;
+			assign dma_reservation = 1'b0;
+			assign dma_mem_valid = '0;
+			assign dma_mem_write = '0;
+			assign dma_mem_hemisphere = '0;
+			assign dma_mem_bank = '0;
+			assign dma_mem_stream = '0;
+			assign dma_mem_row = '0;
+			assign dma_mem_data = '0;
+		end
+	endgenerate
+
 	// FU Cluster owns QCTL, Schedule Cycle and all FU-local instruction Frontends.
 	lpu_fu_subsystem_cluster #(
 		.MEM_IMEM_DEPTH(PROGRAM_MEM_IMEM_DEPTH), .MXM_IMEM_DEPTH(PROGRAM_MXM_IMEM_DEPTH),
@@ -324,7 +505,9 @@ module lpu_top #(
 		.USE_SRAM_MACRO(USE_SRAM_MACRO), .USE_NATIVE_MEM(USE_NATIVE_MEM),
 		.ENABLE_QCTL(ENABLE_QCTL),
 		.SXM_MEM_BANK_MASK(SXM_MEM_BANK_MASK),
-		.QCTL_QUEUE_COUNT(QCTL_QUEUE_COUNT)
+		.QCTL_QUEUE_COUNT(QCTL_QUEUE_COUNT),
+		.ENABLE_DATA_DMA(ENABLE_DATA_DMA),
+		.DATA_DMA_MEM_QUEUE_DEPTH(DATA_DMA_MEM_QUEUE_DEPTH)
 	) u_fu_subsystems (
 		.clk_i, .rst_ni, .program_reset_i,
 		.mem_program_valid_i(mem_program_valid), .mem_program_ready_o(mem_program_ready),
@@ -376,6 +559,19 @@ module lpu_top #(
 		.sxm_tp_issue_valid_o, .sxm_tp_issue_ready_i, .sxm_tp_issue_operand_o, .sxm_tp_issue_fifo_transpose_o,
 		.sxm_tp_issue_cycle_o, .sxm_tp_execution_busy_i,
 		.sxm_mem_issue_ready_i, .sxm_mem_execution_busy_i,
+		.dma_reservation_i(dma_reservation),
+		.dma_mem_valid_i(dma_mem_valid),
+		.dma_mem_ready_o(dma_mem_ready),
+		.dma_mem_write_i(dma_mem_write),
+		.dma_mem_hemisphere_i(dma_mem_hemisphere),
+		.dma_mem_bank_i(dma_mem_bank),
+		.dma_mem_stream_i(dma_mem_stream),
+		.dma_mem_row_i(dma_mem_row),
+		.dma_mem_data_i(dma_mem_data),
+		.dma_mem_response_valid_o(dma_mem_response_valid),
+		.dma_mem_response_error_o(dma_mem_response_error),
+		.dma_mem_response_data_o(dma_mem_response_data),
 		.vxm_fault_o, .stream_conflict_o
 	);
 endmodule
+

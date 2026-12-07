@@ -16,7 +16,9 @@ module lpu_mem_subsystem #(
 	parameter integer QCTL_QUEUE_ENTRY_LIMIT = 16,
 	parameter integer QCTL_GENERATION_WIDTH = 64,
 	parameter integer QCTL_ENTRY_INDEX_WIDTH = QCTL_QUEUE_ENTRY_LIMIT <= 1 ? 1 : $clog2(QCTL_QUEUE_ENTRY_LIMIT),
-	parameter integer QCTL_ENTRY_COUNT_WIDTH = $clog2(QCTL_QUEUE_ENTRY_LIMIT + 1)
+	parameter integer QCTL_ENTRY_COUNT_WIDTH = $clog2(QCTL_QUEUE_ENTRY_LIMIT + 1),
+	parameter bit ENABLE_DATA_DMA = 1'b0,
+	parameter integer DATA_DMA_MEM_QUEUE_DEPTH = 2
 ) (
 	// Clock, reset and execution control.
 	input logic clk_i,
@@ -110,7 +112,20 @@ module lpu_mem_subsystem #(
 
 	// MEM execution fault and Stream conflict status.
 	output logic [lpu_pkg::MEM_BANKS_PER_HEMISPHERE-1:0] mem_fault_o,
-	output logic conflict_o
+	output logic conflict_o,
+
+	// Independent, queued Data DMA vector commands for the native executor.
+	input logic dma_mem_valid_i,
+	output logic dma_mem_ready_o,
+	input logic dma_mem_write_i,
+	input logic [6:0] dma_mem_bank_i,
+	input logic [4:0] dma_mem_stream_i,
+	input logic [14:0] dma_mem_row_i,
+	input logic [255:0] dma_mem_data_i,
+	output logic dma_mem_response_valid_o,
+	output logic dma_mem_response_error_o,
+	output logic [255:0] dma_mem_response_data_o,
+	output logic dma_mem_pending_o
 );
 	import lpu_program_load_pkg::*;
 	localparam integer QUEUE_COUNT = lpu_pkg::MEM_BANKS_PER_HEMISPHERE;
@@ -388,29 +403,90 @@ module lpu_mem_subsystem #(
 			logic [2*NATIVE_SRF_COLUMNS*4-1:0] srf_collision;
 			logic [52*8-1:0] internal_collision;
 
+			logic [QUEUE_COUNT-1:0] dma_native_valid;
+			logic [31:0] dma_native_command;
+			logic [4*32-1:0] dma_inject_valid;
+			logic [4*32*64-1:0] dma_inject_data;
+			logic [2*NATIVE_SRF_COLUMNS*4*32-1:0] srf_state_valid;
+			logic [(QUEUE_COUNT/8+1)*2*32*4-1:0] mem_consume;
+			logic dma_owns_mem;
+
 			assign execution_issue_ready = '1;
 			assign mem_fault_o = command_fault | native_bank_fault;
-			assign east_edge_valid_o = boundary_valid_out[0+:4*32];
+			assign east_edge_valid_o = dma_owns_mem ? '0 : boundary_valid_out[0+:4*32];
 			assign east_edge_data_o = boundary_data_out[0+:4*32*64];
-			assign west_edge_valid_o = boundary_valid_out[4*32+:4*32];
+			assign west_edge_valid_o = dma_owns_mem ? '0 : boundary_valid_out[4*32+:4*32];
 			assign west_edge_data_o = boundary_data_out[4*32*64+:4*32*64];
 			assign conflict_o = (|srf_collision) || (|internal_collision);
+
+			if(ENABLE_DATA_DMA)begin : gen_dma_endpoint
+				// Wait until the earlier MEM command and SRF streams have drained.
+				// A wave, once started, runs without any further ready handshake.
+				lpu_data_dma_mem_endpoint #(
+					.QUEUE_DEPTH(DATA_DMA_MEM_QUEUE_DEPTH),
+					.BANK_COUNT(QUEUE_COUNT),
+					.COLUMNS(NATIVE_SRF_COLUMNS)
+				) u_dma_endpoint (
+					.clk_i,
+					.rst_ni,
+					.launch_allowed_i(!run_i && !native_execution_busy && !(|srf_state_valid) &&
+						!(|east_edge_valid_i) && !(|west_edge_valid_i)),
+					.request_valid_i(dma_mem_valid_i),
+					.request_ready_o(dma_mem_ready_o),
+					.request_write_i(dma_mem_write_i),
+					.request_bank_i(dma_mem_bank_i),
+					.request_stream_i(dma_mem_stream_i),
+					.request_row_i(dma_mem_row_i),
+					.request_data_i(dma_mem_data_i),
+					.response_valid_o(dma_mem_response_valid_o),
+					.response_error_o(dma_mem_response_error_o),
+					.response_data_o(dma_mem_response_data_o),
+					.busy_o(dma_mem_pending_o),
+					.owns_mem_o(dma_owns_mem),
+					.command_valid_o(dma_native_valid),
+					.command_o(dma_native_command),
+					.inject_valid_o(dma_inject_valid),
+					.inject_data_o(dma_inject_data),
+					.collect_valid_i(boundary_valid_out[0+:4*32]),
+					.collect_data_i(boundary_data_out[0+:4*32*64]),
+					.mem_consume_i(mem_consume),
+					.mem_fault_i((|native_bank_fault) || conflict_o || (|execution_issue_valid) ||
+						(|east_edge_valid_i) || (|west_edge_valid_i))
+				);
+			end
+			else begin : gen_no_dma_endpoint
+				assign dma_mem_ready_o = 1'b0;
+				assign dma_mem_response_valid_o = 1'b0;
+				assign dma_mem_response_error_o = 1'b0;
+				assign dma_mem_response_data_o = '0;
+				assign dma_mem_pending_o = 1'b0;
+				assign dma_owns_mem = 1'b0;
+				assign dma_native_valid = '0;
+				assign dma_native_command = '0;
+				assign dma_inject_valid = '0;
+				assign dma_inject_data = '0;
+			end
 
 			lpu_mem_srf_command_integration #(
 				.MEM_SLICES(lpu_pkg::MEM_SLICES_PER_HEMISPHERE),
 				.MEM_SLICES_PER_GROUP(lpu_pkg::MEM_SLICES_PER_GROUP),
 				.MEM_DEPTH_ROWS(DEPTH_ROWS),
-				.COLUMNS(NATIVE_SRF_COLUMNS)
+				.COLUMNS(NATIVE_SRF_COLUMNS),
+				.ENABLE_DMA_NATIVE(ENABLE_DATA_DMA)
 			) u_native_mem (
 				.clk_i, .rst_ni,
 				.vmodel_issue_valid_i(execution_issue_valid),
 				.vmodel_issue_instruction_i(execution_issue_instruction),
 				.native_issue_valid_o(native_issue_valid), .native_issue_o(native_command),
 				.command_fault_o(command_fault), .command_unsupported_o(command_unsupported),
-				.boundary_valid_i({west_edge_valid_i, east_edge_valid_i}),
-				.boundary_data_i({west_edge_data_i, east_edge_data_i}),
+				.dma_native_valid_i(dma_native_valid),
+				.dma_native_command_i(dma_native_command),
+				.boundary_valid_i(dma_owns_mem ? {dma_inject_valid, {4*32{1'b0}}} :
+					{west_edge_valid_i, east_edge_valid_i}),
+				.boundary_data_i(dma_owns_mem ? {dma_inject_data, {4*32*64{1'b0}}} :
+					{west_edge_data_i, east_edge_data_i}),
 				.boundary_valid_o(boundary_valid_out), .boundary_data_o(boundary_data_out),
-				.state_valid_o(), .state_data_o(), .mem_boundary_consume_o(),
+				.state_valid_o(srf_state_valid), .state_data_o(), .mem_boundary_consume_o(mem_consume),
 				.mem_producer_valid_o(), .mem_producer_data_o(),
 				.mem_producer_direction_o(), .mem_producer_stream_o(),
 				.mem_producer_boundary_o(), .srf_collision_o(srf_collision),
@@ -421,6 +497,11 @@ module lpu_mem_subsystem #(
 		end
 		else begin : gen_legacy_execution
 			assign native_execution_busy = 1'b0;
+			assign dma_mem_ready_o = 1'b0;
+			assign dma_mem_response_valid_o = 1'b0;
+			assign dma_mem_response_error_o = 1'b0;
+			assign dma_mem_response_data_o = '0;
+			assign dma_mem_pending_o = 1'b0;
 			logic [51:0] legacy_issue_valid;
 			logic [52*lpu_pkg::MEM_INSTRUCTION_WIDTH-1:0] legacy_issue_instruction;
 			logic [52*4-1:0] legacy_tile_fault;
@@ -460,4 +541,5 @@ module lpu_mem_subsystem #(
 		end
 	endgenerate
 endmodule
+
 

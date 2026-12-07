@@ -14,6 +14,7 @@ module lpu_mem_srf_command_integration #(
   parameter integer LOCAL_CONSUMERS      = 2,
   parameter integer P_LPU_PROFILE        = 0,
   parameter integer MEM_ACTIVE_ROWS      = MEM_DEPTH_ROWS,
+  parameter bit ENABLE_DMA_NATIVE = 1'b0,
   localparam integer F = P_LPU_PROFILE == 0 ? MEM_SLICES : 52,
   localparam integer G = P_LPU_PROFILE == 0 ? MEM_SLICES_PER_GROUP : 4,
   localparam integer T = P_LPU_PROFILE == 0 ? SUPERLANES : lpu_native_config_pkg::tile_rows(P_LPU_PROFILE),
@@ -56,10 +57,24 @@ module lpu_mem_srf_command_integration #(
   output logic [F*2*T-1:0] mem_internal_collision_o,
   output logic [F*2-1:0] mem_bank_fault_valid_o,
   output logic mem_fault_valid_o,
-  output logic mem_busy_o
+  output logic mem_busy_o,
+
+  // Native Data DMA command, applied only to the selected bank. Normal
+  // scheduled commands always retain their existing zero-cycle priority.
+  input logic [F*2-1:0] dma_native_valid_i,
+  input logic [31:0] dma_native_command_i
 );
+  logic [F*2-1:0] bank_issue_valid;
+  logic [F*2*32-1:0] bank_issue_command;
+
   generate
     for (genvar bank = 0; bank < F*2; bank = bank + 1) begin : gen_adapter
+      assign bank_issue_valid[bank] = native_issue_valid_o[bank] ||
+        (ENABLE_DMA_NATIVE && dma_native_valid_i[bank]);
+      assign bank_issue_command[bank*32+:32] =
+        (ENABLE_DMA_NATIVE && dma_native_valid_i[bank] && !native_issue_valid_o[bank]) ?
+        dma_native_command_i : native_issue_o[bank*32+:32];
+
       lpu_mem_command_adapter u_adapter (
         .issue_valid_i(vmodel_issue_valid_i[bank]),
         .issue_instruction_i(vmodel_issue_instruction_i[
@@ -87,8 +102,8 @@ module lpu_mem_srf_command_integration #(
   ) u_phase2a_data_plane (
     .clk_i,
     .rst_ni,
-    .bank_issue_valid_i(native_issue_valid_o),
-    .bank_issue_i(native_issue_o),
+    .bank_issue_valid_i(bank_issue_valid),
+    .bank_issue_i(bank_issue_command),
     .boundary_valid_i,
     .boundary_data_i,
     .boundary_valid_o,
@@ -109,3 +124,4 @@ module lpu_mem_srf_command_integration #(
     .mem_busy_o
   );
 endmodule
+
