@@ -1,6 +1,6 @@
 rtl/mxm/lpu_mxm_config_pkg.sv
 rtl/mxm/lpu_mxm_backend_isa_pkg.sv
-rtl/mxm/icu/lpu_mxm_isa_pkg.sv
+rtl/icu/icu_mxm/lpu_mxm_isa_pkg.sv
 rtl/mxm/lpu_mxm_supercell_math_pkg.sv
 rtl/mxm/lpu_mxm_weight_dequant_pipe.sv
 rtl/mxm/lpu_mxm_bf16_dot_csa.sv
@@ -29,14 +29,10 @@ rtl/mem/lpu_mem_hemisphere.sv
 rtl/vxm/lpu_vxm_math_pkg.sv
 rtl/vxm/lpu_vxm_fp16_pkg.sv
 rtl/vxm/lpu_vxm_input_converter.sv
-rtl/vxm/lpu_vxm_fp16_stream_groups.sv
 rtl/vxm/lpu_vxm_local_decoder.sv
 rtl/vxm/lpu_vxm_datapath_mux.sv
-rtl/vxm/lpu_vxm_datapath_stage.sv
 rtl/vxm/lpu_vxm_global_config.sv
-rtl/vxm/lpu_vxm_instruction_controller.sv
-rtl/sxm/lpu_sxm_control.sv
-rtl/sxm/lpu_sxm_slice.sv
+rtl/icu/icu_vxm/lpu_vxm_instruction_controller.sv
 rtl/vxm/lpu_vxm_control.sv
 rtl/vxm/lpu_vxm_mul8x8.sv
 rtl/vxm/lpu_vxm_csa3_2.sv
@@ -55,7 +51,6 @@ rtl/vxm/lpu_vxm_grouped_lzc.sv
 rtl/vxm/lpu_vxm_shared_left_shift.sv
 rtl/vxm/lpu_vxm_shared_float_adder.sv
 rtl/vxm/lpu_vxm_basic_alu.sv
-rtl/vxm/lpu_vxm_lut_storage.sv
 rtl/vxm/lpu_vxm_lut_sram.sv
 rtl/vxm/lpu_vxm_tile_lut.sv
 rtl/vxm/lpu_vxm_log_math_pkg.sv

@@ -74,6 +74,10 @@ module lpu_vxm_subsystem #(
 	logic [3:0] repeat_phase;
 	logic controller_busy, controller_done, controller_fault;
 	logic execution_idle, execution_fault, completed_q;
+	logic slice_config_ready, slice_execute_ready, slice_idle, slice_busy, adapter_fault;
+	logic [7:0] slice_local_valid;
+	logic slice_global_valid, slice_execute;
+	logic [3:0] slice_phase;
 
 	assign local_rst_n = rst_ni && !program_reset_i;
 	assign queue_index = program_destination_i[7:0];
@@ -86,7 +90,7 @@ module lpu_vxm_subsystem #(
 	assign frontend_ready_o = (&queue_ready) && !fault_o;
 	assign frontend_idle_o = (&queue_idle) && !(|config_valid) && !controller_busy && execution_idle;
 	assign done_o = completed_q;
-	assign fault_o = route_fault_q || bundle_fault_q || (|queue_fault) || controller_fault || execution_fault;
+	assign fault_o = route_fault_q || bundle_fault_q || (|queue_fault) || controller_fault || adapter_fault || execution_fault;
 	// Submit one legal Local/Global bundle and pop exactly one configuration from each configured queue on that edge.
 	assign command_fire = bundle_valid && bundle_legal && command_ready && run_i && !fault_o;
 	assign config_pop = command_fire ? configured : 8'b0;
@@ -240,23 +244,57 @@ module lpu_vxm_subsystem #(
 		.fault_o(controller_fault)
 	);
 
-	// Only the controller creates Execute; a configuration load has no implicit
-	// execution side effect. All four rows must drain before command retirement.
-	lpu_vxm_slice u_execution (
+	// Translate the controller handshake into one Global/Local load pulse and one
+	// registered Execute per accepted iteration. Immediate data remains resident
+	// in command_immediate_q until the controller retires the complete command.
+	lpu_vxm_slice_issue_adapter u_slice_issue_adapter (
 		.clk_i,
 		.rst_ni(local_rst_n),
 		.run_i(run_i && !fault_o),
-		.local_issue_valid_i(config_active),
-		.local_issue_instruction_i(config_local),
-		.global_issue_valid_i(config_load && config_ready),
-		.global_issue_instruction_i(config_global),
+
+		.config_load_i(config_load),
+		.config_active_i(config_active),
 		.config_ready_o(config_ready),
-		.execute_valid_i(execute_valid && run_i && !fault_o),
+		.execute_valid_i(execute_valid),
 		.execute_ready_o(execute_ready),
-		.repeat_control_i(repeat_phase),
-		.immediate_valid_i(command_immediate_valid_q),
-		.immediate_data_i(command_immediate_q),
-		.idle_o(execution_idle),
+		.repeat_phase_i(repeat_phase),
+
+		.slice_config_ready_i(slice_config_ready),
+		.slice_local_valid_o(slice_local_valid),
+		.slice_global_valid_o(slice_global_valid),
+		.slice_execute_ready_i(slice_execute_ready),
+		.slice_execute_o(slice_execute),
+		.slice_phase_o(slice_phase),
+		.slice_idle_i(slice_idle),
+		.slice_busy_i(slice_busy),
+		.drained_o(execution_idle),
+		.fault_o(adapter_fault)
+	);
+
+	// Sequential mode disables the legacy Execute-on-configuration path. Local
+	// slots and the Global word use the native lpu_pkg field order at both ends.
+	lpu_vxm_slice #(
+		.TILES(4)
+	) u_execution (
+		.clk_i,
+		.rst_ni(local_rst_n),
+		.run_i(run_i && !fault_o),
+		.local_issue_valid_i(slice_local_valid),
+		.local_issue_instruction_i(config_local),
+		.global_issue_valid_i(slice_global_valid),
+		.global_issue_instruction_i(config_global),
+
+		.sequential_i(1'b1),
+		.seq_config_ready_o(slice_config_ready),
+		.seq_execute_i(slice_execute),
+		.seq_execute_ready_o(slice_execute_ready),
+		.seq_phase_i(slice_phase),
+		.seq_immediate_valid_i(command_immediate_valid_q),
+		.seq_immediate_i(command_immediate_q),
+		.seq_idle_o(slice_idle),
+		.busy_o(slice_busy),
+
+		// The DEV sequential Program ABI has no LUT configuration or write record.
 		.lut_config_valid_i(1'b0),
 		.lut_config_bank_i('0),
 		.lut_config_input_min_i('0),
@@ -288,7 +326,7 @@ module lpu_vxm_subsystem #(
 			completed_q <= 0;
 		end
 		else begin
-			if(execution_fault || controller_fault)begin
+			if(execution_fault || adapter_fault || controller_fault)begin
 				bundle_fault_q <= 1;
 			end
 			if(program_valid_i && program_ready_o && !route_legal)begin

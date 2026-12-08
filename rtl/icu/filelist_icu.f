@@ -52,4 +52,5 @@ rtl/icu/icu_sxm/lpu_sxm_tp_program_frontend.sv
 rtl/icu/icu_vxm/lpu_vxm_sequential_decoder.sv
 rtl/icu/icu_vxm/lpu_vxm_local_imem_frontend.sv
 rtl/icu/icu_vxm/lpu_vxm_instruction_controller.sv
+rtl/icu/icu_vxm/lpu_vxm_slice_issue_adapter.sv
 rtl/icu/icu_vxm/lpu_vxm_subsystem.sv
