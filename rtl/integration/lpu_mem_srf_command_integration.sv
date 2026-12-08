@@ -124,4 +124,3 @@ module lpu_mem_srf_command_integration #(
     .mem_busy_o
   );
 endmodule
-

@@ -139,10 +139,12 @@ module lpu_top #(
 
 	// CModel SXM execution boundary. For each Hemisphere, bit 0 is T and bit 1 is P.
 	output logic [3:0] sxm_tp_issue_valid_o,
+	// Reserved compatibility input. Native T/P now returns Ready inside the FU cluster.
 	input logic [3:0] sxm_tp_issue_ready_i,
 	output logic [59:0] sxm_tp_issue_operand_o,
 	output logic [3:0] sxm_tp_issue_fifo_transpose_o,
 	output logic [127:0] sxm_tp_issue_cycle_o,
+	// Reserved compatibility input. The native executor owns the internal drain status.
 	input logic [1:0] sxm_tp_execution_busy_i,
 	output logic [1:0] sxm_fault_o,
 	output logic vxm_fault_o,
@@ -574,4 +576,3 @@ module lpu_top #(
 		.vxm_fault_o, .stream_conflict_o
 	);
 endmodule
-

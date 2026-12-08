@@ -47,8 +47,8 @@ module lpu_instruction_dma #(
 );
 	import lpu_program_load_pkg::*;
 
-	localparam integer DMA_KEEP_WIDTH = DMA_DATA_WIDTH / 8;
-	localparam integer RESPONSE_WIDTH = DMA_DATA_WIDTH + DMA_KEEP_WIDTH + DMA_ID_WIDTH + 2;
+	localparam integer DMA_BYTE_MASK_WIDTH = DMA_DATA_WIDTH / 8;
+	localparam integer RESPONSE_WIDTH = DMA_DATA_WIDTH + DMA_BYTE_MASK_WIDTH + DMA_ID_WIDTH + 2;
 
 	logic ctrl_dma_cmd_fire;
 	logic ddr_read_rsp_fire;
@@ -61,6 +61,7 @@ module lpu_instruction_dma #(
 	logic response_enqueue_ready;
 	logic [RESPONSE_WIDTH-1:0] response_enqueue_data;
 	logic [RESPONSE_WIDTH-1:0] response_dequeue_data;
+	logic [DMA_BYTE_MASK_WIDTH-1:0] rsp_head_byte_valid_mask;
 	logic [$clog2(RX_FIFO_DEPTH+1)-1:0] response_level;
 	logic response_id_mismatch_w;
 	logic response_error_w;
@@ -98,9 +99,11 @@ module lpu_instruction_dma #(
 		reasm_rsp_error_o,
 		reasm_rsp_id_o,
 		reasm_rsp_last_o,
-		reasm_rsp_keep_o,
+		rsp_head_byte_valid_mask,
 		reasm_rsp_data_o
 	} = response_dequeue_data;
+	// The FIFO payload is unreset and its empty head may be stale. Only a valid beat has byte lanes.
+	assign reasm_rsp_keep_o = reasm_rsp_valid_o ? rsp_head_byte_valid_mask : '0;
 
 	assign response_id_mismatch_w = ddr_read_rsp_fire &&
 		(!outstanding_dequeue_valid || (ddr_read_rsp_id_i != outstanding_head_id));

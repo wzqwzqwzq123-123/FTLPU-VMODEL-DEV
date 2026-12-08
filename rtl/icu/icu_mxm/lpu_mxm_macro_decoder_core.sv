@@ -948,20 +948,28 @@ module lpu_mxm_macro_decoder_core #(
 		end
 	end
 
-	// Queue Control, the two Macro counters and first-Macro identity share the
-	// Context Fire boundary so one accepted Context consumes exactly one Macro.
+	// Queue Control, RUN_HEADER and Context Fire maintain the Macro counters.
+	// A long Run captures its length before returning to the flag phase.
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
 			control_received_q <= 1'b0;
 			first_macro_pending_q <= 1'b0;
 			queue_macro_remaining_q <= '0;
 			run_macro_remaining_q <= '0;
+			run_header_phase_q <= RUN_PHASE_FLAG;
 		end
 		else begin
 			if(ctrl_idle_global_accept_control_w && control_legal_w)begin
 				control_received_q <= 1'b1;
 				queue_macro_remaining_q <= word_i[1] ? word_i[27:4] : '0;
 				first_macro_pending_q <= word_i[1] && (word_i[27:4] != 24'd0);
+			end
+
+			if(ctrl_run_header_capture_flag_w)begin
+				run_header_phase_q <= reservoir_q[0] ? RUN_PHASE_LENGTH : RUN_PHASE_FLAG;
+			end
+			else if(ctrl_run_header_capture_length_w)begin
+				run_header_phase_q <= RUN_PHASE_FLAG;
 			end
 
 			if(ctrl_run_header_capture_flag_w && !reservoir_q[0])begin
@@ -978,55 +986,10 @@ module lpu_mxm_macro_decoder_core #(
 		end
 	end
 
-	// Parser subphases only sequence fields within one architectural state.
+	// DICT_STORE owns its Count/Entry phase and the Queue-local dictionary writes.
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
 			dict_store_phase_q <= DICT_PHASE_COUNT;
-			run_header_phase_q <= RUN_PHASE_FLAG;
-			template_phase_q <= TEMPLATE_PHASE_HEADER;
-			escape_phase_q <= ESCAPE_PHASE_MODE;
-		end
-		else begin
-			if(ctrl_dict_store_capture_count_w && (reservoir_q[2:0] != 3'd0))begin
-				dict_store_phase_q <= DICT_PHASE_ENTRY;
-			end
-
-			if(ctrl_run_header_capture_flag_w)begin
-				run_header_phase_q <= reservoir_q[0] ? RUN_PHASE_LENGTH : RUN_PHASE_FLAG;
-			end
-			else if(ctrl_run_header_capture_length_w)begin
-				run_header_phase_q <= RUN_PHASE_FLAG;
-			end
-
-			if(ctrl_template_capture_extended_w)begin
-				template_phase_q <= TEMPLATE_PHASE_PAYLOAD;
-			end
-			else if(ctrl_template_capture_compact_w)begin
-				template_phase_q <= (compact_payload_target_w == 8'd0) ? TEMPLATE_PHASE_VALIDATE : TEMPLATE_PHASE_PAYLOAD;
-			end
-			else if(ctrl_template_capture_payload_w && ((template_payload_count_q + template_chunk_width_w) == template_payload_target_q))begin
-				template_phase_q <= TEMPLATE_PHASE_VALIDATE;
-			end
-			else if(ctrl_template_latch_schedule_w)begin
-				template_phase_q <= TEMPLATE_PHASE_HEADER;
-			end
-
-			if(ctrl_get_delta_select_escape_w)begin
-				escape_phase_q <= ESCAPE_PHASE_MODE;
-			end
-			else if(ctrl_escape_capture_mode_w)begin
-				escape_phase_q <= ESCAPE_PHASE_PAYLOAD;
-			end
-			else if(ctrl_escape_capture_payload_w)begin
-				escape_phase_q <= ESCAPE_PHASE_MODE;
-			end
-		end
-	end
-
-	// Dictionary entries are Queue-local and are written once before execution.
-	// in DICT_STORE, write the dictionary
-	always_ff @(posedge clk_i or negedge rst_ni) begin
-		if(!rst_ni)begin
 			dictionary_count_q <= '0;
 			dictionary_index_q <= '0;
 			dictionary_lookup_index_q <= '0;
@@ -1036,6 +999,10 @@ module lpu_mxm_macro_decoder_core #(
 			end
 		end
 		else begin
+			if(ctrl_dict_store_capture_count_w && (reservoir_q[2:0] != 3'd0))begin
+				dict_store_phase_q <= DICT_PHASE_ENTRY;
+			end
+
 			if(ctrl_dict_store_capture_count_w)begin
 				dictionary_count_q <= reservoir_q[2:0];
 				dictionary_index_q <= 3'd0;
@@ -1053,14 +1020,13 @@ module lpu_mxm_macro_decoder_core #(
 		end
 	end
 
-	// Running state and pending Delta fields are independent of Run boundaries.
+	// Reconstruct the running state and select pending Delta from Dictionary or Escape.
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
 			running_start_cycle_q <= '0;
 			running_operand_q <= '0;
 			pending_delta_start_q <= '0;
 			pending_delta_operand_q <= '0;
-			delta_wide_q <= 1'b0;
 		end
 		else begin
 			if(ctrl_init_global_capture_state_w)begin
@@ -1086,6 +1052,25 @@ module lpu_mxm_macro_decoder_core #(
 					pending_delta_operand_q <= {{18{reservoir_q[35]}}, reservoir_q[35:22]};
 				end
 			end
+		end
+	end
+
+	// ESCAPE owns the Mode/Payload phase and retains the selected payload width.
+	always_ff @(posedge clk_i or negedge rst_ni) begin
+		if(!rst_ni)begin
+			escape_phase_q <= ESCAPE_PHASE_MODE;
+			delta_wide_q <= 1'b0;
+		end
+		else begin
+			if(ctrl_get_delta_select_escape_w)begin
+				escape_phase_q <= ESCAPE_PHASE_MODE;
+			end
+			else if(ctrl_escape_capture_mode_w)begin
+				escape_phase_q <= ESCAPE_PHASE_PAYLOAD;
+			end
+			else if(ctrl_escape_capture_payload_w)begin
+				escape_phase_q <= ESCAPE_PHASE_MODE;
+			end
 
 			if(ctrl_escape_capture_mode_w)begin
 				delta_wide_q <= reservoir_q[0];
@@ -1093,9 +1078,10 @@ module lpu_mxm_macro_decoder_core #(
 		end
 	end
 
-	// Template capture and normalized schedule registers are updated once per Run.
+	// TEMPLATE owns header/payload/validation sequencing and the per-Run schedule.
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
+			template_phase_q <= TEMPLATE_PHASE_HEADER;
 			template_extended_q <= 1'b0;
 			template_shape_q <= '0;
 			template_native_q <= '0;
@@ -1111,6 +1097,19 @@ module lpu_mxm_macro_decoder_core #(
 			template_target_q <= TARGET_NONE;
 		end
 		else begin
+			if(ctrl_template_capture_extended_w)begin
+				template_phase_q <= TEMPLATE_PHASE_PAYLOAD;
+			end
+			else if(ctrl_template_capture_compact_w)begin
+				template_phase_q <= (compact_payload_target_w == 8'd0) ? TEMPLATE_PHASE_VALIDATE : TEMPLATE_PHASE_PAYLOAD;
+			end
+			else if(ctrl_template_capture_payload_w && ((template_payload_count_q + template_chunk_width_w) == template_payload_target_q))begin
+				template_phase_q <= TEMPLATE_PHASE_VALIDATE;
+			end
+			else if(ctrl_template_latch_schedule_w)begin
+				template_phase_q <= TEMPLATE_PHASE_HEADER;
+			end
+
 			if(ctrl_template_capture_extended_w)begin
 				template_extended_q <= 1'b1;
 				template_shape_q <= 2'd0;

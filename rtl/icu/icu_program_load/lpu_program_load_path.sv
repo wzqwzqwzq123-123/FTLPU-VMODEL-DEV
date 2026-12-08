@@ -85,7 +85,7 @@ module lpu_program_load_path #(
 	logic reasm_rsp_valid;
 	logic reasm_rsp_ready;
 	logic [DMA_DATA_WIDTH-1:0] reasm_rsp_data;
-	logic [DMA_DATA_WIDTH/8-1:0] reasm_rsp_keep;
+	logic [DMA_DATA_WIDTH/8-1:0] reasm_rsp_byte_valid_mask;
 	logic reasm_rsp_last;
 	logic [7:0] reasm_rsp_id;
 	logic reasm_rsp_error;
@@ -178,7 +178,7 @@ module lpu_program_load_path #(
 		.reasm_rsp_valid_o(reasm_rsp_valid),
 		.reasm_rsp_ready_i(reasm_rsp_ready),
 		.reasm_rsp_data_o(reasm_rsp_data),
-		.reasm_rsp_keep_o(reasm_rsp_keep),
+		.reasm_rsp_keep_o(reasm_rsp_byte_valid_mask),
 		.reasm_rsp_last_o(reasm_rsp_last),
 		.reasm_rsp_id_o(reasm_rsp_id),
 		.reasm_rsp_error_o(reasm_rsp_error),
@@ -209,7 +209,7 @@ module lpu_program_load_path #(
 		.reasm_rsp_valid_i(reasm_rsp_valid),
 		.reasm_rsp_ready_o(reasm_rsp_ready),
 		.reasm_rsp_data_i(reasm_rsp_data),
-		.reasm_rsp_keep_i(reasm_rsp_keep),
+		.reasm_rsp_keep_i(reasm_rsp_byte_valid_mask),
 		.reasm_rsp_last_i(reasm_rsp_last),
 		.reasm_rsp_id_i(reasm_rsp_id),
 		.reasm_rsp_error_i(reasm_rsp_error),

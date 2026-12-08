@@ -73,8 +73,9 @@ module lpu_program_load_reassembler #(
 	logic [31:0] image_received_q;
 	logic [15:0] generated_word_count_q;
 
-	logic [BUFFER_COUNT_WIDTH-1:0] keep_byte_count_w;
-	logic keep_mask_illegal_w;
+	logic [DMA_BYTES-1:0] rsp_byte_valid_mask_w;
+	logic [BUFFER_COUNT_WIDTH-1:0] rsp_valid_byte_count_w;
+	logic rsp_byte_mask_illegal_w;
 	logic config_start_w;
 	logic config_descriptor_illegal_w;
 	logic reasm_rsp_fire;
@@ -95,32 +96,32 @@ module lpu_program_load_reassembler #(
 	integer append_index;
 	integer byte_index;
 
-	function automatic [BUFFER_COUNT_WIDTH-1:0] count_keep_bytes(
-		input logic [DMA_BYTES-1:0] keep
+	function automatic [BUFFER_COUNT_WIDTH-1:0] count_valid_bytes(
+		input logic [DMA_BYTES-1:0] byte_valid_mask
 	);
 		integer index;
 		begin
-			count_keep_bytes = '0;
+			count_valid_bytes = '0;
 			for(index = 0; index < DMA_BYTES; index = index + 1)begin
-				if(keep[index])begin
-					count_keep_bytes = count_keep_bytes + 1'b1;
+				if(byte_valid_mask[index])begin
+					count_valid_bytes = count_valid_bytes + 1'b1;
 				end
 			end
 		end
 	endfunction
 
-	function automatic logic keep_has_hole(input logic [DMA_BYTES-1:0] keep);
+	function automatic logic byte_mask_has_hole(input logic [DMA_BYTES-1:0] byte_valid_mask);
 		integer index;
 		logic zero_seen;
 		begin
 			zero_seen = 1'b0;
-			keep_has_hole = 1'b0;
+			byte_mask_has_hole = 1'b0;
 			for(index = 0; index < DMA_BYTES; index = index + 1)begin
-				if(!keep[index])begin
+				if(!byte_valid_mask[index])begin
 					zero_seen = 1'b1;
 				end
 				else if(zero_seen)begin
-					keep_has_hole = 1'b1;
+					byte_mask_has_hole = 1'b1;
 				end
 			end
 		end
@@ -153,9 +154,11 @@ module lpu_program_load_reassembler #(
 	assign reasm_word_imem_address_o = image_imem_base_address_q + generated_word_count_q;
 	assign reasm_word_image_last_o = final_word_w;
 
-	assign keep_byte_count_w = count_keep_bytes(reasm_rsp_keep_i);
-	assign keep_mask_illegal_w = reasm_rsp_fire &&
-		((keep_byte_count_w == '0) || keep_has_hole(reasm_rsp_keep_i));
+	// KEEP describes byte lanes, not a count. A bubble contributes no bytes to the ready calculation.
+	assign rsp_byte_valid_mask_w = reasm_rsp_valid_i ? reasm_rsp_keep_i : '0;
+	assign rsp_valid_byte_count_w = count_valid_bytes(rsp_byte_valid_mask_w);
+	assign rsp_byte_mask_illegal_w = reasm_rsp_fire &&
+		((rsp_valid_byte_count_w == '0) || byte_mask_has_hole(rsp_byte_valid_mask_w));
 
 	assign buffer_after_pop_w = reasm_word_fire ? (buffer_q >> word_shift_bits_w) : buffer_q;
 	assign count_after_pop_w = reasm_word_fire ? (buffer_count_q - word_bytes_w) : buffer_count_q;
@@ -166,13 +169,13 @@ module lpu_program_load_reassembler #(
 		append_index = 0;
 		if(reasm_rsp_fire)begin
 			for(byte_index = 0; byte_index < DMA_BYTES; byte_index = byte_index + 1)begin
-				if(reasm_rsp_keep_i[byte_index])begin
+				if(rsp_byte_valid_mask_w[byte_index])begin
 					buffer_next_w[(count_after_pop_w + append_index) * 8 +: 8] =
 						reasm_rsp_data_i[byte_index * 8 +: 8];
 					append_index = append_index + 1;
 				end
 			end
-			buffer_count_next_w = count_after_pop_w + keep_byte_count_w;
+			buffer_count_next_w = count_after_pop_w + rsp_valid_byte_count_w;
 		end
 	end
 
@@ -200,13 +203,13 @@ module lpu_program_load_reassembler #(
 			(config_fifo_dequeue_expected_word_count_i != image_expected_word_count_q))));
 
 	assign reasm_rsp_ready_o = config_seen_q && !fault_q &&
-		(count_after_pop_w + keep_byte_count_w <= BUFFER_BYTES);
+		(count_after_pop_w + rsp_valid_byte_count_w <= BUFFER_BYTES);
 	assign reasm_rsp_fire = reasm_rsp_valid_i && reasm_rsp_ready_o;
 	// The accepted final DMA beat retires one burst descriptor; reassembled iMEM words may still be buffered.
 	assign config_fifo_dequeue_ready_o = reasm_rsp_fire && reasm_rsp_last_i;
 
-	assign transaction_received_next_w = transaction_received_q + keep_byte_count_w;
-	assign image_received_next_w = image_received_q + keep_byte_count_w;
+	assign transaction_received_next_w = transaction_received_q + rsp_valid_byte_count_w;
+	assign image_received_next_w = image_received_q + rsp_valid_byte_count_w;
 	assign expected_image_bytes_w = {16'd0, image_expected_word_count_q} *
 		(image_format_q == PROGRAM_FORMAT_96 ? 32'd12 : 32'd16);
 	assign reasm_rsp_id_mismatch_w = reasm_rsp_fire && (reasm_rsp_id_i != config_fifo_dequeue_dma_id_i);
@@ -222,12 +225,12 @@ module lpu_program_load_reassembler #(
 
 	assign idle_o = !image_active_q && !config_seen_q && !config_fifo_dequeue_valid_i && (buffer_count_q == '0);
 
-	assign fault_o = fault_q || config_descriptor_illegal_w || keep_mask_illegal_w ||
+	assign fault_o = fault_q || config_descriptor_illegal_w || rsp_byte_mask_illegal_w ||
 		reasm_rsp_id_mismatch_w || response_error_w || burst_length_mismatch_w ||
 		image_length_mismatch_w;
 	assign fault_code_o = fault_q ? fault_code_q :
 		(config_descriptor_illegal_w ? PROGRAM_FAULT_DESCRIPTOR :
-		(keep_mask_illegal_w ? PROGRAM_FAULT_KEEP :
+		(rsp_byte_mask_illegal_w ? PROGRAM_FAULT_KEEP :
 		(reasm_rsp_id_mismatch_w ? PROGRAM_FAULT_DMA_ID :
 		(response_error_w ? PROGRAM_FAULT_DMA_RESPONSE :
 		(burst_length_mismatch_w ? PROGRAM_FAULT_BURST_LENGTH :
@@ -325,7 +328,7 @@ module lpu_program_load_reassembler #(
 				fault_q <= 1'b1;
 				fault_code_q <= PROGRAM_FAULT_DESCRIPTOR;
 			end
-			else if(keep_mask_illegal_w && reasm_rsp_ready_o)begin
+			else if(rsp_byte_mask_illegal_w && reasm_rsp_ready_o)begin
 				fault_q <= 1'b1;
 				fault_code_q <= PROGRAM_FAULT_KEEP;
 			end

@@ -82,6 +82,7 @@ module lpu_sxm_subsystem #(
 	logic monitor_bad_w;
 	logic [T-1:0] block_ready_w;
 
+	// Publish completion and writer status directly; these are not new pipeline stages.
 	assign pending_o = pending_w;
 	assign writer_busy_o = writer_busy_w;
 	assign writer_fault_o = writer_fault_w;
@@ -114,7 +115,14 @@ module lpu_sxm_subsystem #(
 		.block_matrix_o(batch_block_matrix_o),
 		.block_column_o(batch_block_column_o),
 		.busy_o(core_busy_w),
-		.fault_o(batch_fault_o)
+		.fault_o(batch_fault_o),
+		// This standalone batch core uses private storage. The full core owns the shared ports.
+		.compat_write_rows_i('0),
+		.compat_write_data_i('0),
+		.compat_read_data_o(),
+		.pool_write_rows_i('0),
+		.pool_write_data_i('0),
+		.pool_read_o()
 	);
 
 	// WriteTap integration accepts matrix mode only, even though the standalone core also supports vectors.
