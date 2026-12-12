@@ -1,8 +1,7 @@
 // Runtime installs one immutable upstream-format u32 table (2 words/entry,
 // 8 words/segment). A task grants banks/streams for ONE physical interval.
 // No DDR pointer chasing here: table RAM is local; only payloads use AXI.
-module lpu_dma_expert_loader #(parameter F=52, V=32, ROWS=8192, parameter bit ENABLE=1,
- parameter bit PAGE_FENCE=0)(
+module lpu_dma_expert_loader #(parameter F=52, V=32, ROWS=8192, parameter bit ENABLE=1)(
  input logic clk_i,rst_ni,clear_i,word_valid_i,input logic [31:0] word_i,
  input logic [10:0] experts_i,input logic [8:0] segments_i,output logic config_ready_o,
  input logic task_valid_i,output logic task_ready_o,input logic [9:0] expert_i,
@@ -84,11 +83,9 @@ module lpu_dma_expert_loader #(parameter F=52, V=32, ROWS=8192, parameter bit EN
        if(k+1==nseg)begin k<=0;ptr<=12'(2*experts+8*first_seg);scan<=0;end else k<=k+1'b1;end
    ISSUE:if(rejected_i || cycle_i>=base[255:192])finish(1);
      else if(accepted_i)begin
-       // MIU keeps each segment's native-retire debt. Only its page fence
-       // drives result_i; legacy callers still return one result per segment.
+       // Each accepted segment waits for its DMA descriptor to retire before the next segment.
        began<=1;
-       if(PAGE_FENCE && k+1<nseg)begin k<=k+1'b1;state<=READSEG;end
-       else state<=WAITRES;
+       state<=WAITRES;
      end
    WAITRES:begin if(cancel_i)killed<=1;
      if(result_i)begin if(error_i || killed || cancel_i)finish(1);

@@ -1,5 +1,5 @@
 // One hemisphere. MEM banks consume directly from their physical relay, while
-// MXM/SXM consume the terminal port. Central VXM/Peer never enter the chain.
+// MXM/SXM consume the terminal port. Central VXM bypasses the chain.
 module lpu_product_program_relay #(parameter H=0, ACTIVE_COLUMNS=52, MXMS=2)(
  input wire clk_i,rst_ni,in_valid,output wire in_ready,input wire in_ctl,in_last,
  input wire [3:0] in_kind,in_strb,input wire [7:0] in_idx,input wire [16:0] in_addr,input wire [127:0] in_data,
@@ -9,7 +9,7 @@ module lpu_product_program_relay #(parameter H=0, ACTIVE_COLUMNS=52, MXMS=2)(
  output wire [27:0] bank_strb,output wire [118:0] bank_addr,output wire [895:0] bank_data,
  output wire idle,fault);
  import lpu_program_load_pkg::*;
- wire bypass=in_kind==PROGRAM_TARGET_VXM || in_kind==PROGRAM_PEER_IMEM;
+ wire bypass=in_kind==PROGRAM_TARGET_VXM;
  wire chain_ready,tail_valid,tail_ctl,tail_last;
  wire [14:0] tail_key;
  wire [3:0] tail_strb; wire [16:0] tail_addr; wire [127:0] tail_data;

@@ -50,9 +50,7 @@ proc macro_dbs {root corner macros} {
 # DC 2020.09 rejects default function arguments. Materialize only the affected
 # compilation units in this run; leave the published sources and filelists intact.
 proc dc_compatible_sources {sources work_dir} {
-    set edits [dict create \
-        lpu_miu_cfg_pkg.sv [list {int max_beats = MIU_MAX_BURST_BEATS} {int max_beats}] \
-        lpu_idma_engine.sv [list {burst_beats(addr, to_issue)} {burst_beats(addr, to_issue, MIU_MAX_BURST_BEATS)}]]
+    set edits [dict create]
     dict set edits lpu_mem_macro_scheduler.sv [list \
         {assign prime_mode_w = (prime_i === 1'b1) && !run_i;} \
         {always_comb begin

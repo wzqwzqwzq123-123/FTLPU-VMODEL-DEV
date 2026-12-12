@@ -35,9 +35,8 @@ package lpu_program_load_pkg;
 		PROGRAM_TARGET_VXM = 4'd4,
 		PROGRAM_TARGET_SXM_TRANSPOSE = 4'd5,
 		PROGRAM_TARGET_SXM_PERMUTE = 4'd6,
-		PROGRAM_MACRO_PARAM = 4'd12, PROGRAM_MACRO_BACKEND = 4'd13,
+		PROGRAM_MACRO_PARAM = 4'd12, PROGRAM_MACRO_BACKEND = 4'd13
 
-		PROGRAM_PEER_IMEM = 4'd15 // internal sink for v41 native 96-bit endpoint/paired MEM images
 	} lpu_program_target_kind_e;
 
 	// Program Load controls manage local iMEM state. They are not FU instruction opcodes.
@@ -81,21 +80,21 @@ package lpu_program_load_pkg;
     logic [3:0] k;logic [1:0] enc;
     begin k=alias_kind;enc=0;
       case(alias_kind)
-        12:k=7;13:k=8;14:begin k=4;enc=2;end 15:k=9;default:;
+        12:k=7;13:k=8;14:begin k=4;enc=2;end default:;
       endcase
       return {enc,scope==PROGRAM_SCOPE_WEST,k,idx};
     end
   endfunction
   function automatic logic transfer_legal(input logic [14:0] key);
     case(key[14:13])
-      0:return key[11:8]<=9;
+      0:return key[11:8]<=8;
       2:return key[11:8]==4;
       default:return 0;
     endcase
   endfunction
   function automatic logic [3:0] endpoint_kind(input logic [14:0] key);
     case({key[14:13],key[11:8]})
-      6'h07:return 12;6'h08:return 13;6'h24:return 14;6'h09:return 15;
+      6'h07:return 12;6'h08:return 13;6'h24:return 14;
       default:return key[11:8];
     endcase
   endfunction

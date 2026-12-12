@@ -9,8 +9,7 @@ module lpu_program_control_system #(
 	parameter integer SXM_IMEM_DEPTH = 1024,
 	parameter integer ACTIVE_CONTEXTS = 4,
     parameter integer MXMS_PER_HEMISPHERE = 2,
-	parameter integer COMMAND_ADDRESS_WIDTH = COMMAND_DEPTH <= 1 ? 1 : $clog2(COMMAND_DEPTH),
-    parameter bit ENABLE_PEER_PROGRAM = 0
+	parameter integer COMMAND_ADDRESS_WIDTH = COMMAND_DEPTH <= 1 ? 1 : $clog2(COMMAND_DEPTH)
 ) (
 	input logic clk_i,
 	input logic rst_ni,
@@ -37,7 +36,7 @@ module lpu_program_control_system #(
 	output logic load_start_ready_o,
 	input logic [COMMAND_ADDRESS_WIDTH:0] load_start_command_count_i,
 
-	// External DDR/C2C fabric boundary. The RTL owns request ordering and response reassembly.
+	// Instruction DDR boundary. The RTL owns request ordering and response reassembly.
 	output logic dma_cmd_valid_o,
 	input logic dma_cmd_ready_i,
 	output logic [63:0] dma_cmd_address_o,
@@ -83,10 +82,7 @@ module lpu_program_control_system #(
 	input logic endpoint_execution_drained_i,
 	input logic endpoint_fault_i,
 	input logic [5:0] endpoint_fault_code_i,
-	input logic [31:0] endpoint_schedule_cycle_i,
-    output wire pending_peer_image_o,
-    output wire loading_peer_image_o,
-    input tri0 defer_peer_refill_i
+	input logic [31:0] endpoint_schedule_cycle_i
 );
 	import lpu_program_load_pkg::*;
 
@@ -115,22 +111,7 @@ module lpu_program_control_system #(
 	logic [3:0] mxm_compute_target_seen_q;
 	// Remote macro kind 7/8 shares pins with the v1 event namespace.
     logic [7:0] vxm_queue_seen_q;
-    // v41 native 96-bit kinds 8/9 are endpoint words, NOT the existing
-    // 128-bit native MXM calendars on the same pins. Kind 0 native is the
-    // paired MEM IQ; macro MEM (encoding 0) remains on its original route.
-    wire [1:0] peer_class=command_write_target_kind_i==8?0:(command_write_target_kind_i==9?1:2);
-    logic [2:0] peer_seen;
-    logic normal_seen;
-    // LOAD binds the task before its command is stored. Native MEM by itself
-    // keeps the normal path's unsupported-encoding fault; no backpatch at START.
-    wire native96=command_write_encoding_mode_i==PROGRAM_ENCODING_NATIVE &&
-                  command_write_format_i==PROGRAM_FORMAT_96;
-    wire peer_signature=native96 && command_write_target_kind_i inside {4'd0,4'd8,4'd9};
-    wire peer_desc=ENABLE_PEER_PROGRAM && peer_signature &&
-                   (peer_class!=2 || (|peer_seen[1:0]));
-    logic [7:0] peer_queue [0:2]; // valid only with corresponding peer_seen bit
-    wire [3:0] route_kind=peer_desc?PROGRAM_PEER_IMEM:
-                          (command_write_encoding_mode_i==PROGRAM_ENCODING_MACRO && command_write_target_kind_i==7)?PROGRAM_MACRO_PARAM:
+    wire [3:0] route_kind=(command_write_encoding_mode_i==PROGRAM_ENCODING_MACRO && command_write_target_kind_i==7)?PROGRAM_MACRO_PARAM:
                           (command_write_encoding_mode_i==PROGRAM_ENCODING_MACRO && command_write_target_kind_i==8)?PROGRAM_MACRO_BACKEND:
                           command_write_target_kind_i;
     wire mxm_macro=route_kind inside {PROGRAM_TARGET_MXM_LOAD,PROGRAM_TARGET_MXM_COMPUTE,PROGRAM_TARGET_MXM_DEQUANT,PROGRAM_MACRO_PARAM,PROGRAM_MACRO_BACKEND};
@@ -204,12 +185,6 @@ module lpu_program_control_system #(
 		command_local_queue_w = command_write_global_queue_id_i;
 		command_target_valid_w = 1'b0;
 		case(route_kind)
-            // Central loader sink; hemisphere is part of the queue identity, not the ingress wire.
-            PROGRAM_PEER_IMEM: begin
-                command_target_valid_w=peer_desc && (command_write_global_queue_id_i <
-                     (peer_class==2 ? lpu_pkg::MEM_BANK_COUNT : 2));
-                command_local_queue_w=command_write_global_queue_id_i+(peer_class==2 ? 4 : 2*peer_class);
-            end
 			PROGRAM_TARGET_MEM: begin
 				if(command_write_global_queue_id_i < lpu_pkg::MEM_BANK_COUNT) begin
 					command_target_valid_w = 1'b1;
@@ -248,24 +223,13 @@ module lpu_program_control_system #(
 	end
 
 	logic command_refill;
-    // A typeless REFILL may introduce the first endpoint LOAD after the
-    // loader has already started. Do not convert a borrowed DMA prefetch
-    // into a Peer image until the borrowing Context, including result, drains.
-    wire defer_first_peer = command_write_valid_i && defer_peer_refill_i && command_refill && !normal_seen &&
-        !(|peer_seen) && peer_desc && command_write_opcode_i==PROGRAM_LOADER_LOAD_IMEM;
-	assign command_write_ready_o = !defer_first_peer && loader_command_write_ready && (!load_request_active_q || command_refill) &&
+	assign command_write_ready_o = loader_command_write_ready && (!load_request_active_q || command_refill) &&
 		!descriptor_fault_q;
 	assign command_write_fire = command_write_valid_i && command_write_ready_o;
 	assign descriptor_invalid_w = command_write_fire &&
 		(command_write_opcode_i == PROGRAM_LOADER_LOAD_IMEM) &&
-		(!command_target_valid_w || (!peer_desc && command_write_target_kind_i>PROGRAM_TARGET_MXM_BACKEND) ||
-         (peer_desc ? (normal_seen || command_write_encoding_mode_i!=PROGRAM_ENCODING_NATIVE ||
-           command_write_format_i!=PROGRAM_FORMAT_96 || command_write_imem_base_address_i!=0 ||
-           !command_write_image_first_i || !command_write_image_last_i ||
-           command_write_byte_count_i!=12*command_write_expected_word_count_i ||
-           command_write_expected_word_count_i>(peer_class==2?5:1)) :
-           (|peer_seen)) ||
-		 (peer_desc ? 1'b0 : (route_kind==PROGRAM_TARGET_SXM_TRANSPOSE || route_kind==PROGRAM_TARGET_SXM_PERMUTE) ?
+		(!command_target_valid_w || command_write_target_kind_i>PROGRAM_TARGET_MXM_BACKEND ||
+		 ((route_kind==PROGRAM_TARGET_SXM_TRANSPOSE || route_kind==PROGRAM_TARGET_SXM_PERMUTE) ?
            (command_write_encoding_mode_i!=PROGRAM_ENCODING_MACRO || command_write_format_i!=PROGRAM_FORMAT_96 ||
             command_write_byte_count_i%12!=0 || command_write_expected_word_count_i!=command_write_byte_count_i/12 ||
             {1'b0,command_write_imem_base_address_i}+command_write_expected_word_count_i>SXM_IMEM_DEPTH) :
@@ -289,7 +253,6 @@ module lpu_program_control_system #(
 		descriptor_duplicate_w = 1'b0;
 		if(command_write_fire && (command_write_opcode_i == PROGRAM_LOADER_LOAD_IMEM) && command_target_valid_w)begin
 			case(route_kind)
-				PROGRAM_PEER_IMEM: descriptor_duplicate_w=peer_seen[peer_class];
                 PROGRAM_TARGET_VXM: descriptor_duplicate_w=vxm_queue_seen_q[command_write_global_queue_id_i[2:0]];
 				PROGRAM_TARGET_MEM: descriptor_duplicate_w = mem_target_seen_q[command_write_global_queue_id_i];
 				PROGRAM_TARGET_MXM_LOAD: descriptor_duplicate_w = mxm_load_target_seen_q[command_write_global_queue_id_i[1:0]];
@@ -333,12 +296,7 @@ module lpu_program_control_system #(
 
 	assign program_start_ack_o = loader_program_start && cluster_start_ready;
 	assign load_start_ready_o = loader_start_ready && !load_request_active_q && !descriptor_fault_q;
-	// In Peer mode PRIME traffic can follow the last iMEM write acknowledgement.
-    // Use the accepted table classification, including a LOAD table write on this edge.
-    assign pending_peer_image_o=(|peer_seen) || (command_write_fire && peer_desc &&
-        command_write_opcode_i==PROGRAM_LOADER_LOAD_IMEM);
-    assign loading_peer_image_o=loader_busy && pending_peer_image_o;
-	assign program_load_complete_o = instruction_load_done && (!(|peer_seen) || !loader_busy);
+	assign program_load_complete_o = instruction_load_done;
 	assign program_ready_o = program_load_complete_o && cluster_frontends_ready && !program_fault_o;
 	assign program_running_o = cluster_started && !program_done_q && !program_fault_o;
 	assign program_done_o = program_done_q;
@@ -415,7 +373,7 @@ module lpu_program_control_system #(
 		.east_commit_valid_i(cluster_commit_valid[0]),
 		.east_commit_ready_o(east_commit_ready),
 		.east_commit_error_i(cluster_commit_error[0]),
-		.weight_load_done_i(start_pending_q && dependencies_ready_i && (!(|peer_seen) || !loader_busy)),
+		.weight_load_done_i(start_pending_q && dependencies_ready_i),
 		.all_frontends_ready_i(cluster_frontends_ready),
 		.instruction_load_done_o(instruction_load_done),
 		.program_start_o(loader_program_start),
@@ -456,7 +414,6 @@ module lpu_program_control_system #(
 
 	always_ff @(posedge clk_i or negedge rst_ni) begin
 		if(!rst_ni)begin
-            peer_seen<=0;normal_seen<=0;
 			descriptor_fault_q <= 1'b0;
 			vxm_queue_seen_q <= 0;
 			mem_target_seen_q <= '0;
@@ -466,7 +423,6 @@ module lpu_program_control_system #(
 			native_target_seen_q <= '0;
 		end
 		else if(program_reset_i)begin
-            peer_seen<=0;normal_seen<=0;
 			descriptor_fault_q <= 1'b0;
 			vxm_queue_seen_q <= 0;
 			mem_target_seen_q <= '0;
@@ -476,29 +432,16 @@ module lpu_program_control_system #(
 			native_target_seen_q <= '0;
 		end
 		else begin
-			// PRIME also carries an externally supplied destination. Never allow a
-            // host COMMIT to address the private sink directly or truncate an
-            // out-of-range physical queue during local-id translation.
+				// A COMMIT uses the same queue bounds as its matching image.
             if(descriptor_invalid_w || descriptor_duplicate_w ||
                (command_write_fire && command_write_opcode_i==PROGRAM_LOADER_COMMIT_QUEUE &&
-                (command_write_target_kind_i==PROGRAM_PEER_IMEM ||
-                 (peer_signature && !peer_desc) || (!peer_desc && (|peer_seen)) ||
-                 (peer_desc && (!command_target_valid_w || !peer_seen[peer_class] ||
-                                peer_queue[peer_class]!=command_write_global_queue_id_i)))))begin
-				descriptor_fault_q <= 1'b1;
+                (!command_target_valid_w || command_write_target_kind_i>PROGRAM_TARGET_MXM_BACKEND ||
+                 command_write_encoding_mode_i!=PROGRAM_ENCODING_MACRO)))begin
+                descriptor_fault_q <= 1'b1;
 			end
-            // A previously stored ordinary PRIME must not execute in a later
-            // Peer epoch even when it preceded the first LOAD in command RAM.
-            if(command_write_fire && command_write_opcode_i==PROGRAM_LOADER_COMMIT_QUEUE &&
-               !peer_signature) normal_seen<=1;
 			if(command_write_fire && (command_write_opcode_i == PROGRAM_LOADER_LOAD_IMEM) &&
 				command_target_valid_w && !descriptor_invalid_w && !descriptor_duplicate_w)begin
-				if(!peer_desc) normal_seen<=1;
                 case(route_kind)
-                    PROGRAM_PEER_IMEM: begin
-                        peer_seen[peer_class]<=1;
-                        peer_queue[peer_class]<=command_write_global_queue_id_i;
-                    end
 					PROGRAM_TARGET_VXM: vxm_queue_seen_q[command_write_global_queue_id_i[2:0]] <= 1'b1;
 					PROGRAM_TARGET_MEM: mem_target_seen_q[command_write_global_queue_id_i] <= 1'b1;
 					PROGRAM_TARGET_MXM_LOAD: mxm_load_target_seen_q[command_write_global_queue_id_i[1:0]] <= 1'b1;

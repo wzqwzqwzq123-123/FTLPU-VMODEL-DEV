@@ -1,7 +1,5 @@
 // One physical side: local program writes, queue clocks, execution and stream wiring.
 module lpu_hemisphere #(
-    parameter bit MIU_MODE=0,PP=1,
-    parameter int M=lpu_miu_cfg_pkg::MIU_AXI_PORTS,localparam int MC=lpu_miu_cfg_pkg::waves(M),IL=lpu_miu_cfg_pkg::reasm_per_hem(M),
     parameter integer H = 0,
     parameter integer PACKED_MEM_ROW_BITS = 13,
     parameter integer DMA_TILES=4,
@@ -14,16 +12,10 @@ module lpu_hemisphere #(
     parameter integer ACTIVE_MEM_COLUMNS = 52,
     parameter integer MXM_ACCUMULATOR_BLOCK_COUNT = lpu_pkg::MXM_ACCUMULATOR_BLOCK_COUNT,
     parameter bit ENABLE_SXM_VXM_EXECUTION = 1'b1,
-    parameter integer QCTL_QUEUE_COUNT = 228,
-    parameter bit ENABLE_PEER_PROGRAM=0
+    parameter integer QCTL_QUEUE_COUNT = 228
 ) (
     input logic clk_i,
     input logic rst_ni,
-    input lpu_miu_cfg_pkg::iport_t [IL-1:0] ib,output lpu_miu_cfg_pkg::iack_t [IL-1:0] back,
-    input wire [MC-1:0] miu_v,miu_w,miu_lease,
-    input wire [MC-1:0][6:0] miu_bank,input wire [MC-1:0][4:0] miu_sr,
-    input wire [MC-1:0][14:0] miu_row,input wire [MC-1:0][DMA_TILES*64-1:0] miu_payload,
-    output wire [MC-1:0] miu_ready,miu_ret,miu_err,output wire [MC-1:0][DMA_TILES*64-1:0] miu_value,
     input logic program_reset_i,
     input logic discard_partial_sums_i,
     input logic execution_run,
@@ -117,10 +109,8 @@ module lpu_hemisphere #(
     wire [1:0] mxm_execution_busy;
     wire [5:0] mem_frontend_fault_code;
     wire [12:0] launch, enqueue, lr, er, cal_ready, cal_idle, cal_fault;
-    lpu_miu_cfg_pkg::iack_t [IL-1:0] mem_ack,qa[13];
     wire [1:0] mxm_tail;
     logic [12:0][31:0] issue_stamp;
-    always_comb begin back=mem_ack;for(int j=0;j<13;j++)back|=qa[j];end
     wire [127:0] word_q[13]; wire [31:0] aux_q[13];
     wire sxm_busy, edge_execution_busy;
     logic selected_ready_w, selected_valid_w, write_fire_w, write_error_w, route_error_fire_w;
@@ -162,9 +152,6 @@ module lpu_hemisphere #(
                             MXM_SLOT==2?lpu_mxm_isa_pkg::MXM_QUEUE_DEQUANT:
                             MXM_SLOT==3?lpu_mxm_isa_pkg::MXM_QUEUE_COMPUTE:
                             lpu_mxm_isa_pkg::MXM_QUEUE_BACKEND;
-        if(!(MIU_MODE && q>=3 && ID<ACTIVE_MXMS))begin
-          assign qa[q]='0;
-        end
         wire addressed=(q<2 ? (sink_target_kind_i==(q==0 ? PROGRAM_TARGET_SXM_TRANSPOSE : PROGRAM_TARGET_SXM_PERMUTE)) :
                         (q>=3 && sink_target_kind_i==M)) && sink_queue_id_i==ID;
         wire fire=sink_valid_i && sink_ready_o;
@@ -181,7 +168,7 @@ module lpu_hemisphere #(
         end else begin
           assign local_run=execution_run; assign local_cycle=schedule_cycle_q;
         end
-        if(!(MIU_MODE && q>=3 && ID<ACTIVE_MXMS))assign issue_stamp[q]=local_cycle;
+        assign issue_stamp[q]=local_cycle;
         if(q<2 && ENABLE_SXM_VXM_EXECUTION)begin:g_sxm_calendar
           wire [15:0] operand;
           lpu_sxm_fifo_frontend #(.T(DMA_TILES),.ROT(q==1),.DEPTH(SXM_IMEM_DEPTH),.CTX(SXM_IMEM_DEPTH)) u_calendar(
@@ -191,14 +178,6 @@ module lpu_hemisphere #(
             .last(sink_last_i),.issue(launch[q]),.op(operand),
             .ready(cal_ready[q]),.idle(cal_idle[q]),.fault(cal_fault[q]));
           assign word_q[q]={112'b0,operand}; assign aux_q[q]='0;
-        end else if (MIU_MODE && q>=3 && ID<ACTIVE_MXMS) begin:g_miu_icu
-          wire live;wire [48:0] instruction;
-          lpu_miu_icu_target #(.LANES(IL),.KIND(M),.ID(ID),.QUEUE_KIND(KIND),.DEPTH(MXM_IMEM_DEPTH),.CTX(ACTIVE_CONTEXTS),.PP(PP)) target(
-            .clk_i,.rst_ni,.port(ib),.ack(qa[q]),.enable(!mxm_active_i[LOCAL_CTL]||mxm_enable_i[LOCAL_CTL]),
-            .safe_edge(!mxm_tail[ID]),.issue_ready(er[q]&&lr[q]),.issue(launch[q]),.op(instruction),
-            .stamp(issue_stamp[q]),.running(live),.fault(cal_fault[q]),.flip());
-          assign word_q[q]=128'(instruction);assign aux_q[q]=0;
-          assign cal_ready[q]=1;assign cal_idle[q]=!live;
         end else if (q>=3 && ID<ACTIVE_MXMS) begin:g_icu
           // The product loader uses 12/13 for packed PARAM/BACKEND; translate to canonical target kinds.
           localparam logic [3:0] TARGET=MXM_SLOT==1 ? PROGRAM_TARGET_MXM_PARAM_LOAD :
@@ -232,7 +211,6 @@ module lpu_hemisphere #(
                         selected_valid_w = 1'b1;
                     end
                 end
-                PROGRAM_PEER_IMEM: selected_valid_w=ENABLE_PEER_PROGRAM && H==0;
                 PROGRAM_TARGET_VXM: begin selected_valid_w=ENABLE_SXM_VXM_EXECUTION && H==0 && sink_queue_id_i<8;selected_ready_w=!selected_valid_w || raw_sink_ready;end
                 PROGRAM_TARGET_SXM_TRANSPOSE,PROGRAM_TARGET_SXM_PERMUTE:
                   selected_valid_w=ENABLE_SXM_VXM_EXECUTION && sink_queue_id_i==0;
@@ -252,7 +230,6 @@ module lpu_hemisphere #(
                 (!selected_valid_w ||
                  ((sink_target_kind_i inside {PROGRAM_TARGET_SXM_TRANSPOSE,PROGRAM_TARGET_SXM_PERMUTE}) &&
                   (sink_strb_i!=4'b0111 || sink_imem_address_i>=SXM_IMEM_DEPTH)) ||
-                 ((sink_target_kind_i==PROGRAM_PEER_IMEM) && sink_strb_i!=4'b0111) ||
                  ((sink_target_kind_i == PROGRAM_TARGET_MEM) &&
                   ((sink_strb_i != 4'b0111) ||
                    (sink_imem_address_i >= MEM_IMEM_DEPTH))) ||
@@ -321,7 +298,6 @@ module lpu_hemisphere #(
             wire [DMA_TILES*4-1:0] wt_target;
             wire [3:0] wt_busy,wt_fault;
             lpu_mem_subsystem #(
-                .M(M),.MIU_MODE(MIU_MODE),.PP(PP),
                 .HAS_WRITETAP(1'b0),
         .PACKED_MEM_ROW_BITS(PACKED_MEM_ROW_BITS),
                 .DMA_TILES(DMA_TILES),
@@ -330,8 +306,6 @@ module lpu_hemisphere #(
                 .DEPTH_ROWS(MEM_DEPTH_ROWS),
                 .ACTIVE_COLUMNS(ACTIVE_MEM_COLUMNS)
             ) u_mem_subsystem (
-                .ib,.back(mem_ack),.miu_v,.miu_w,.miu_lease,.miu_bank,.miu_sr,.miu_row,.miu_payload,
-                .miu_ready,.miu_ret,.miu_err,.miu_value,
                 .wt_cmd_valid_i(wt_cmd_valid),.wt_cmd_i(wt_cmd),.wt_valid_i(wt_valid),.wt_data_i(wt_data),
                 .wt_target_i(wt_target),.wt_sample_valid_o(wt_sample),.wt_foreign_cmd_o(wt_foreign),
                 .wt_busy_o(wt_busy),.wt_fault_o(wt_fault),
@@ -367,7 +341,7 @@ module lpu_hemisphere #(
             assign {wt_cmd_valid,wt_cmd,wt_valid,wt_data,wt_target}='0;
             wire [15:0] txop=word_q[0][15:0],rxop=word_q[1][15:0];
             lpu_sxm_fifo_execution #(.T(DMA_TILES)) u_sxm_fifo (
-                .clk(clk_i),.rst_n(rst_ni && !program_reset_i),.run(execution_run||MIU_MODE),
+                .clk(clk_i),.rst_n(rst_ni && !program_reset_i),.run(execution_run),
                 .trans(launch[0]),.local_mode(txop[15]),.ts(txop[5:0]),.td(txop[11:6]),.tp(txop[12]),
                 .rotate(launch[1]),.rs(rxop[5:0]),.rd(rxop[11:6]),.rp(rxop[12]),
                 .shift(rxop[13+:$clog2(DMA_TILES)]),.busy(sxm_busy),
@@ -382,7 +356,7 @@ module lpu_hemisphere #(
                     if (!rst_ni) begin
                         sxm_east_valid <= '0;
                         sxm_west_valid <= '0;
-                    end else if (!execution_run&&!MIU_MODE) begin
+                    end else if (!execution_run) begin
                         sxm_east_valid <= '0;
                         sxm_west_valid <= '0;
                     end else begin
@@ -415,7 +389,7 @@ module lpu_hemisphere #(
                   for(genvar j=0;j<5;j++)assign payload[j*128+:128]=word_q[Q+j];
 
                     lpu_mxm_native_stream #(.T(DMA_TILES)) u_execution(
-                    .clk_i,.rst_ni(rst_ni && !discard_partial_sums_i),.run_i(datapath_enabled_q||MIU_MODE),
+                    .clk_i,.rst_ni(rst_ni && !discard_partial_sums_i),.run_i(datapath_enabled_q),
                     .enqueue_i(enqueue[Q+:5]),.launch_i(launch[Q+:5]),
                     .payload_i(payload),.enqueue_ready_o(er[Q+:5]),.launch_ready_o(lr[Q+:5]),
                     .east_valid_i(sxm_east_valid),.east_data_i(sxm_east_data),
